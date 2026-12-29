@@ -61,8 +61,17 @@ Pre-seeded directly from the **Book Reading Tally** session:
 - **Search & Warp**: fuzzy search across title, author, series, tags, and memory clues—dims unrelated splats and smoothly flies the camera to matches.
 - **Background Cover Fetcher**: one-click "Fetch missing covers" trigger + automatic palette extraction directly from real covers on load/upload so splat colors automatically reflect real cover artwork.
 
-### Phase 2: Make It Better (Future Iterations)
-- **Hardcover GraphQL integration** for richer series numbering, trope tags, and Indian regional edition coverage.
+### Phase 2: Make It Better (Active & Upcoming Iterations)
+- **Shipped on `feat/ignition-overhaul` (pending final scrubber review & merge):**
+  - Relativistic black hole hero with Doppler-beamed accretion disk, thin photon ring, screen-space gravitational lensing, interactive `Chaos`/`Clustered`/`Chromatic` layout rings, and bottom-left branding.
+  - Violent volumetric GPGPU ignition explosion (`2.40 s`, up to 100k auto-scaled particles across 16 uneven jets, velocity-stretched sparks, noise-eroded soft gas, PBR solid debris shards, fractured tumbling ring shards, trauma shake, FOV punch, chromatic aberration, noise-broken refraction, and `prefers-reduced-motion` crossfade).
+  - Post-ignition readability polish (richer cluster hues with lower bloom, softer wireframes, focused book centered beside Inspector panel).
+  - Two-pass GPU stardust assembly animation (`morphSpeed = 1.45`, delayed cover/swarm/neighbor transitions, zero background bleed-through).
+  - Multi-instance shelf cloning/switching (`Shelf` modal) and live SSE cover fetching with edition picker.
+- **Upcoming / Backlog:**
+  - **Ambient-life living motion (`ambient-life.md`):** Planned backlog of subtle ambient space & UI life enhancements (created in parallel side thread).
+  - **Cover material A/B test:** Compare matte paper `MeshStandardMaterial` vs crisp unlit/emissive `MeshBasicMaterial` on `coverMesh`.
+  - **Hardcover GraphQL integration** for richer series numbering, trope tags, and Indian regional edition coverage.
 - **Relationship / Constellation mesh toggle** (overlay author, pantheon, and crossover links like *Demigods & Magicians*).
 - **3D spine thickness & hover tilt** proportional to page count + dynamic ambient rim lighting.
 - **Color-accurate OKLab k-means palette extraction** saved server-side via sharp/Pillow on import.

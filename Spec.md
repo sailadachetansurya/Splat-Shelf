@@ -9,25 +9,28 @@
 |                      Browser (Vite + React 19 + TS)               |
 |                                                                   |
 |  +-----------------------+    +--------------------------------+  |
-|  |   Three.js WebGL      |    |      HUD / Drawers / Dialogs   |  |
-|  |   SplatScene.ts       |    |  - Search & Warp bar           |  |
-|  |  - Gaussian shader    |<-->|  - Layout & radius controls    |  |
-|  |  - Billboard covers   |    |  - Book Inspector drawer       |  |
-|  |  - Proximity mesh     |    |  - Author Checklist drawer     |  |
-|  |  - Camera rig         |    |  - JSON Import/Export dialog   |  |
-|  |  - Color extractor    |    |  - Bulk Stack editor           |  |
+|  |   Three.js WebGL2     |    |      HUD / Drawers / Dialogs   |  |
+|  |   SplatScene.ts       |    |  - Hero Black Hole Intro       |  |
+|  |  - Gaussian splats    |<-->|  - Search & Warp bar           |  |
+|  |  - Two-pass stardust  |    |  - Layout & K-neighbor controls|  |
+|  |  - Proximity mesh     |    |  - Book Inspector drawer       |  |
+|  |  - ignition/          |    |  - Author Checklist drawer     |  |
+|  |    IgnitionSystem.ts  |    |  - JSON Import/Export dialog   |  |
+|  |    blackHoleShaders.ts|    |  - Multi-instance Shelf modal  |  |
+|  |    IgnitionPostPass.ts|    |  - Bulk Stack editor           |  |
 |  +-----------------------+    +--------------------------------+  |
 +-----------------------------|-------------------------------------+
-                              | REST JSON + /covers/*
+                              | REST JSON + SSE + /covers/*
 +-----------------------------v-------------------------------------+
 |                 Local Backend (Node 24 + node:sqlite)             |
 |                                                                   |
 |  - server/index.js      HTTP router (static dist + /api + /covers)|
-|  - server/db.js         SQLite schema, migrations, CRUD queries   |
+|  - server/db.js         Multi-instance SQLite (AsyncLocalStorage) |
 |  - server/seed.js       Idempotent 103-book + 4-stack seed data   |
 |  - server/metadata.js   Open Library (+ optional Google Books)    |
-|                         proxy, cover downloader & disk cache      |
-|  - data/splatshelf.db   SQLite database file                      |
+|                         proxy, cover downloader, SSE & cache      |
+|  - data/splatshelf.db   Default SQLite database file              |
+|  - data/instances/      Cloned/isolated shelf instances           |
 |  - data/covers/         Cached JPEG/PNG/WebP/uploaded covers      |
 +-------------------------------------------------------------------+
 ```
@@ -149,6 +152,18 @@ All JSON endpoints live under `/api/*`. Static cached/uploaded images are served
    - **`clustered` (Soft-Clustered Chaos):** Author + series centroid attractors with organic random jitter—still reads haphazard from afar, but clicking a Percy Jackson book reveals Riordanverse siblings nearby.
    - **`chromatic` (Chromatic Nebula):** Hue angle mapped to azimuth, luminance to elevation, saturation to radial distance, plus soft organic jitter.
    - Switching modes smoothly **interpolates (`lerp`)** node positions, micro-clusters, covers, and wireframe endpoints over ~0.9 seconds.
+
+- **Post-Processing Stack:** `EffectComposer` on an HDR multisampled `HalfFloatType` render target (`samples: 4`): `RenderPass` → `UnrealBloomPass` (`strength = 0.27`, `radius = 0.62`, `threshold = 1.04` to keep cluster hues rich and avoid clipping white) → `IgnitionPostPass` (hero gravitational lensing, faint noise-broken shock refraction, short chromatic aberration burst, single soft flash lift) → `GRAIN_VIGNETTE_SHADER` (animated 35mm monochrome grain + vignette) → `OutputPass` (`ACESFilmicToneMapping`).
+- **Two-Pass GPU Stardust Assembly & Swarm:** Pixel-sampled cover point clouds (`14×20 = 280` particles/node via `DataTexture`) animate at `morphSpeed = 1.45` with delayed cover fade-in (`smoothstep(0.58, 0.90, morphProgress)`), delayed hero rectangular border swarm (`smoothstep(0.72, 0.98, morphRaw)`), and delayed neighbor fade-out (`1.0 - smoothstep(0.70, 0.96, morphRaw)`). Shared `BufferGeometry` renders in two isolated passes via `uOnlyHero`: background/neighbors at `renderOrder = 12` (zero bleed-through onto covers) and the active hero at `renderOrder = 305` (`depthTest = false`).
+- **Materials & Lighting:** PBR (`map`, Sobel `normalMap`, `roughnessMap`, `aoMap`, low-intensity `PMREMGenerator` space env map, dynamic core `PointLight`) strictly on drifting asteroids and solid explosion debris shards. Gas particles and Gaussian splats remain strictly emissive. Book covers currently retain matte paper `MeshStandardMaterial` (pending optional A/B comparison with `MeshBasicMaterial`).
+- **Relativistic Black Hole Hero & Volumetric GPGPU Ignition (`src/scene/ignition/`):**
+  - Centered black hole with domain-warped fBM Doppler-beamed accretion disk, thin camera-facing photon ring, and screen-space gravitational lensing.
+  - Three clickable/hoverable concentric HUD rings (`Chaos`, `Clustered`, `Chromatic`) synced with keyboard-accessible `aria-pressed` buttons; `"SplatShelf"` bottom-left and `"Ignite galaxy"` centered under the black hole.
+  - Single-clock `2.40 s` transition: Implosion (`0.00–0.45 s`), Hold (`0.45–0.55 s`), Detonation (`0.55–0.75 s`), Expansion (`0.75–1.60 s`), Condensation (`1.60–2.40 s`).
+  - Auto-scaled GPGPU ping-pong FBOs (`102.4k` Float32 → `50.2k` HalfFloat → `20.7k` fallback), 16 uneven jets, heavy-tailed speed distribution, curl-noise turbulence, exponential drag, 3 layers (velocity-stretched sparks, noise-eroded soft gas, 180 instanced PBR rock shards), and 72 fractured tumbling ring shards. Zero expanding rings, circles, or concentric wavefronts.
+  - Trauma-based camera shake + brief FOV punch; any key/click skips immediately to settled state; `prefers-reduced-motion` runs a short crossfade with zero flash/shake/refraction.
+- **Post-Ignition Readability:** Softened proximity wireframe mesh opacity (`0.19` idle / `0.085` focused) and dynamic Inspector-width camera target offset so the focused book centers in the unobstructed left viewport area.
+- **Living-Motion Roadmap:** Tracked separately in `ambient-life.md` (see `handoff.md`).
 
 ### Interaction & UX Guardrails
 - **Click-to-anchor, not hover-to-explode:**
