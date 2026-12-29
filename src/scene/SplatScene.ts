@@ -209,53 +209,53 @@ const BORDER_FRAGMENT_SHADER = /* glsl */ `
 
   void main() {
     if (uOpacity <= 0.01) discard;
-    // Exact centered frame surrounding the 3.20 x 4.80 cover on a 3.44 x 5.04 plane (no corner square artifacts!)
-    vec2 p = (vUv - 0.5) * vec2(3.44, 5.04);
-    float outerSd = sdBox(p, vec2(1.665, 2.465));
-    float innerSd = sdBox(p, vec2(1.595, 2.395));
-    float frameMask = (1.0 - smoothstep(-0.01, 0.018, outerSd)) * smoothstep(-0.018, 0.01, innerSd);
+    // Plane is 3.56 x 5.16 surrounding exact 3.20 x 4.80 cover -> crisp visible border frame right outside cover edge
+    vec2 p = (vUv - 0.5) * vec2(3.56, 5.16);
+    float outerSd = sdBox(p, vec2(1.72, 2.52));
+    float innerSd = sdBox(p, vec2(1.59, 2.39));
+    float frameMask = (1.0 - smoothstep(-0.008, 0.02, outerSd)) * smoothstep(-0.016, 0.008, innerSd);
     if (frameMask <= 0.01) discard;
 
     // Continuous perimeter coordinate for clean traveling pulses & even dashes
-    float perim = (atan(p.y / 2.46, p.x / 1.66) + 3.14159265) / 6.2831853;
+    float perim = (atan(p.y / 2.48, p.x / 1.68) + 3.14159265) / 6.2831853;
 
     vec3 col = vec3(0.878, 0.682, 0.376); // default antique brass (read)
     float alpha = frameMask;
 
     if (uStatus < 0.5) {
-      // READ: clean warm antique-brass solid frame
-      float sheen = 0.85 + 0.15 * sin((perim - uTime * 0.09) * 6.2831853);
-      col = mix(vec3(0.62, 0.49, 0.32), vec3(0.95, 0.78, 0.46) * sheen, max(uActive * 0.9, 0.35));
-      alpha *= mix(0.65, 0.96, uActive);
+      // READ: unmistakable antique-brass frame with warm specular sweep when focused
+      float sheen = 0.85 + 0.15 * sin((perim - uTime * 0.12) * 6.2831853);
+      col = mix(vec3(0.70, 0.54, 0.34), vec3(0.96, 0.78, 0.44) * sheen, max(uActive, 0.45));
+      alpha *= mix(0.82, 1.0, uActive);
     } else if (uStatus < 1.5) {
-      // READING: emerald-jade with traveling comet pulse
+      // READING: vivid emerald-jade frame with traveling comet pulse
       float comet = pow(0.5 + 0.5 * sin((perim - uTime * 0.24) * 6.2831853), 10.0);
-      col = mix(vec3(0.22, 0.74, 0.56), vec3(0.82, 1.48, 1.18), comet);
-      alpha *= mix(0.76, 1.0, max(uActive, comet));
+      col = mix(vec3(0.22, 0.78, 0.58), vec3(0.82, 1.48, 1.18), comet);
+      alpha *= mix(0.86, 1.0, max(uActive, comet));
     } else if (uStatus < 2.5) {
-      // UNREAD: cool dashed slate blueprint
+      // UNREAD: crisp dashed slate blueprint frame
       float dash = smoothstep(0.36, 0.52, fract(perim * 28.0));
-      col = vec3(0.52, 0.60, 0.74);
-      alpha *= dash * mix(0.60, 0.92, uActive);
+      col = vec3(0.58, 0.68, 0.84);
+      alpha *= dash * mix(0.76, 1.0, uActive);
     } else if (uStatus < 3.5) {
-      // PLANNED: dashed glowing iris-violet
+      // PLANNED: crisp dashed glowing iris-violet frame
       float dash = smoothstep(0.32, 0.48, fract(perim * 24.0 + uTime * 0.04));
-      float pulse = 0.80 + 0.20 * sin(uTime * 2.1);
-      col = vec3(0.66, 0.55, 0.98) * (1.0 + uActive * 0.24);
-      alpha *= dash * pulse * mix(0.70, 0.96, uActive);
+      float pulse = 0.82 + 0.18 * sin(uTime * 2.1);
+      col = vec3(0.70, 0.58, 1.0) * (1.0 + uActive * 0.22);
+      alpha *= dash * pulse * mix(0.82, 1.0, uActive);
     } else {
-      // MYSTERY: amber-gold pulsing double-ticked compass border
-      float ticks = 0.58 + 0.42 * smoothstep(0.45, 0.65, abs(sin(perim * 36.0)));
+      // MYSTERY: amber-gold pulsing compass frame
+      float ticks = 0.60 + 0.40 * smoothstep(0.45, 0.65, abs(sin(perim * 36.0)));
       float pulse = 0.74 + 0.26 * sin(uTime * 2.6);
-      col = vec3(0.96, 0.73, 0.26) * (1.0 + pulse * 0.38);
-      alpha *= ticks * mix(0.78, 1.0, uActive);
+      col = vec3(0.98, 0.75, 0.28) * (1.0 + pulse * 0.34);
+      alpha *= ticks * mix(0.86, 1.0, uActive);
     }
 
     gl_FragColor = vec4(col, alpha * uOpacity);
   }
 `;
 
-// GPU stardust particle cloud morphing between orbiting real-cover pointcloud and assembled cover face
+// GPU stardust particle cloud: orbiting cloud around unfocused nodes; organic rectangular point-cloud swarm ONLY on focused hero!
 const STARDUST_VERTEX_SHADER = /* glsl */ `
   attribute float aNodeIndex;
   attribute vec2 aTargetXY;
@@ -267,6 +267,7 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
   uniform sampler2D uNodeTex;
   uniform float uTexWidth;
   uniform float uTime;
+  uniform float uHeroIndex;
 
   varying vec3 vColor;
   varying float vAlpha;
@@ -279,6 +280,7 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
       return;
     }
 
+    bool isHero = abs(aNodeIndex - uHeroIndex) < 0.5;
     float u = (aNodeIndex + 0.5) / uTexWidth;
     vec4 r0 = texture2D(uNodeTex, vec2(u, 0.125)); // xyz=worldPos, w=morph(0..1)
     vec4 r1 = texture2D(uNodeTex, vec2(u, 0.375)); // xyz=coverRight, w=dim
@@ -287,10 +289,10 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
 
     float morphRaw = clamp(r0.w, 0.0, 1.0);
     float delay = aSwirl.x;
-    float localMorph = smoothstep(delay * 0.44, 0.56 + delay * 0.44, morphRaw);
+    float localMorph = smoothstep(delay * 0.42, 0.54 + delay * 0.42, morphRaw);
     float easeM = localMorph * localMorph * (3.0 - 2.0 * localMorph);
 
-    // Gentle orbital drift in stardust cloud state
+    // Gentle orbital drift in unfocused stardust cloud state
     float t = uTime * aSwirl.y;
     float cs = cos(t);
     float sn = sin(t);
@@ -301,20 +303,17 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
     );
     vec3 cloudPos = r0.xyz + orb;
 
-    // Exact pixel location on the tilted floating cover face
+    // Exact pixel location on the tilted floating cover face (during assembly/dissolve)
     vec3 coverPos = r0.xyz + (r1.xyz * aTargetXY.x + r2.xyz * aTargetXY.y) * r2.w + r3.xyz * 0.03;
 
-    // Exact rectangular border rail with 2 crisp continuous solar-flare coils wrapping IN & OUT of all 4 edges!
-    float hw = 1.66;
-    float hh = 2.46;
+    // Pure organic rectangular point-cloud swarm hugging OUTSIDE the focused cover border (NO spiral / helix!)
+    float hw = 1.76;
+    float hh = 2.56;
     float wEdge = hw * 2.0;
     float hEdge = hh * 2.0;
     float perimLen = 2.0 * (wEdge + hEdge);
-    // Tight, energetic helical swarm hugging all 4 cover edges (high frequency, compact radius!)
-    float strandPhase = step(0.5, fract(aSwirl.z * 3.71)) * 3.14159265;
-    float coilTurns = 18.0;
-    float sNorm = fract(delay + uTime * 0.095);
-    float s = sNorm * perimLen;
+    float driftSpeed = 0.045 + fract(aSwirl.z * 5.17) * 0.055;
+    float s = fract(delay + uTime * driftSpeed) * perimLen;
     vec2 rectXY;
     vec2 outwardN;
     if (s < wEdge) {
@@ -330,42 +329,42 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
       rectXY = vec2(-hw, -hh + (s - (2.0 * wEdge + hEdge)));
       outwardN = vec2(-1.0, 0.0);
     }
+    // Organic outward cloud swarm thickness (strictly >= 0 outward so zero dots invade the cover!)
+    float bandA = fract(aSwirl.z * 7.31);
+    float bandB = 0.5 + 0.5 * sin(uTime * (1.2 + bandA * 1.4) + delay * 31.0);
+    float outOff = (0.04 + bandA * 0.34 + bandB * 0.14) * r2.w;
+    float tanJitter = sin(uTime * 1.6 + delay * 43.0) * 0.09 * r2.w;
+    vec2 tanVec = vec2(-outwardN.y, outwardN.x);
+    float zOff = sin(uTime * 1.3 + delay * 27.0) * 0.18 * r2.w;
+    vec3 swarmPos = r0.xyz
+      + r1.xyz * ((rectXY.x + outwardN.x * outOff / r2.w + tanVec.x * tanJitter / r2.w) * r2.w)
+      + r2.xyz * ((rectXY.y + outwardN.y * outOff / r2.w + tanVec.y * tanJitter / r2.w) * r2.w)
+      + r3.xyz * zOff;
 
-    float coilAngle = sNorm * 6.2831853 * coilTurns + strandPhase - uTime * 3.4;
-    float outWave = cos(coilAngle);
-    float swarmJitter = (fract(aSwirl.z * 13.7) - 0.5) * 0.075 * r2.w;
-    // Compact hugging amplitude: crisp swarm right around the frame, zero loose Christmas-light loops!
-    float outOff = ((outWave >= 0.0 ? outWave * 0.17 : outWave * 0.06) + swarmJitter) * r2.w;
-    float zOff = sin(coilAngle) * 0.18 * r2.w;
-    vec3 auraPos = r0.xyz + r1.xyz * (rectXY.x * r2.w + outwardN.x * outOff) + r2.xyz * (rectXY.y * r2.w + outwardN.y * outOff) + r3.xyz * zOff;
-
-    // Stage 1 (0 -> 0.72): Cloud orbits inward along curl arc to assemble exact cover face
+    // Assembly/dissolve path
     float arc = sin(easeM * 3.14159265);
     float swirlAngle = (1.0 - easeM) * 3.2 + delay * 6.28318;
-    vec3 swirlVec = (r1.xyz * cos(swirlAngle) + r2.xyz * sin(swirlAngle)) * (arc * (1.15 + delay * 1.25));
+    vec3 swirlVec = (r1.xyz * cos(swirlAngle) + r2.xyz * sin(swirlAngle)) * (arc * (1.15 + delay * 1.15));
     vec3 assembledPos = mix(cloudPos, coverPos, easeM) + swirlVec;
 
-    // Stage 2 (0.52 -> 0.86): Particles finish sweeping cleanly onto the helical solar-flare rail so the cover face is spotless fast!
-    float auraBlend = smoothstep(0.52, 0.86, morphRaw);
-    float auraEase = auraBlend * auraBlend * (3.0 - 2.0 * auraBlend);
-    vec3 finalPos = mix(assembledPos, auraPos, auraEase);
+    // ONLY the focused hero book settles into the rectangular border swarm; neighbors cleanly fade out their stardust!
+    float swarmBlend = isHero ? smoothstep(0.45, 0.85, morphRaw) : 0.0;
+    vec3 finalPos = mix(assembledPos, swarmPos, swarmBlend * swarmBlend * (3.0 - 2.0 * swarmBlend));
 
     vec4 mvPos = modelViewMatrix * vec4(finalPos, 1.0);
     gl_Position = projectionMatrix * mvPos;
 
     float dim = r1.w;
     float flash = r3.w;
-    float twinkle = 0.78 + 0.22 * sin(uTime * 3.2 + delay * 28.0);
-    // Genuine 3D wrap occlusion: hide particles that dip BEHIND the cover while keeping outer crests & front loops glowing!
-    float behindInside = (1.0 - smoothstep(-0.22, 0.12, sin(coilAngle))) * (1.0 - smoothstep(-0.08, 0.12, cos(coilAngle)));
-    float wrapVis = mix(1.0, 1.0 - behindInside * 0.92, auraEase);
-    float sizeFactor = mix(1.0, 1.4, arc) + flash * 0.9 + auraEase * (0.14 + max(0.0, sin(coilAngle)) * 0.28);
-    gl_PointSize = clamp((1.15 + aSwirl.z * 1.45) * sizeFactor * (90.0 / max(-mvPos.z, 1.0)), 1.0, 16.0);
+    float twinkle = 0.76 + 0.24 * sin(uTime * 3.2 + delay * 28.0);
+    // Cleanly fade out stardust for settled non-hero neighbor covers so they stay pristine like before
+    float neighborFade = isHero ? 1.0 : (1.0 - smoothstep(0.55, 0.92, morphRaw));
+    float sizeFactor = mix(1.0, 1.38, arc) + flash * 0.9 + swarmBlend * 0.16;
+    gl_PointSize = clamp((1.15 + aSwirl.z * 1.48) * sizeFactor * (92.0 / max(-mvPos.z, 1.0)), 1.0, 16.0);
 
-    // Rich HDR glow on front loops & outward solar-flare crests
-    float hdrBoost = mix(1.25, 1.82, arc) + auraEase * (0.35 + max(0.0, sin(coilAngle)) * 0.45) + flash * 1.6;
+    float hdrBoost = mix(1.25, 1.82, arc) + swarmBlend * 0.35 + flash * 1.6;
     vColor = aColor * hdrBoost;
-    vAlpha = dim * twinkle * wrapVis * mix(0.68, 0.96, max(arc, auraEase * 0.85) + flash * 0.5);
+    vAlpha = dim * twinkle * neighborFade * mix(0.68, 0.94, max(arc, swarmBlend * 0.85) + flash * 0.5);
   }
 `;
 
@@ -548,8 +547,6 @@ export class SplatScene {
   private kNeighborSet = new Set<number>();
   private kNeighborLines: THREE.LineSegments<THREE.BufferGeometry, THREE.LineBasicMaterial>;
   private kNeighborLinePosAttr: THREE.BufferAttribute;
-  private solarFlareRibbons: Array<THREE.Line<THREE.BufferGeometry, THREE.ShaderMaterial>> = [];
-  private solarFlareGroup = new THREE.Group();
   private coverGroupRoot = new THREE.Group();
   private ambientPoints: THREE.Points;
 
@@ -607,7 +604,7 @@ export class SplatScene {
 
   private sharedCoverGeo = new THREE.PlaneGeometry(3.2, 4.8);
   private sharedShadowGeo = new THREE.PlaneGeometry(4.0, 5.6);
-  private sharedBorderGeo = new THREE.PlaneGeometry(3.44, 5.04);
+  private sharedBorderGeo = new THREE.PlaneGeometry(3.56, 5.16);
 
   constructor(container: HTMLElement, callbacks: SplatSceneCallbacks) {
     this.container = container;
@@ -734,10 +731,6 @@ export class SplatScene {
     this.scene.add(this.kNeighborLines);
 
     this.scene.add(this.coverGroupRoot);
-
-    // Continuous 3D glowing solar-flare helical ribbons coiling around all 4 edges of the focused cover
-    this.buildSolarFlareRibbons();
-    this.scene.add(this.solarFlareGroup);
 
     // Build J.A.R.V.I.S. pulsing event-horizon black hole intro
     this.buildJarvisBlackHole();
@@ -990,117 +983,6 @@ export class SplatScene {
           );
         }
       }
-    }
-  }
-
-  private buildSolarFlareRibbons() {
-    const hw = 1.66;
-    const hh = 2.46;
-    const wEdge = hw * 2.0;
-    const hEdge = hh * 2.0;
-    const perimLen = 2.0 * (wEdge + hEdge);
-    const samples = 720;
-    const coilTurns = 18.0;
-
-    for (let strand = 0; strand < 2; strand++) {
-      const phase = strand * Math.PI;
-      const positions = new Float32Array((samples + 1) * 3);
-      const tAttr = new Float32Array(samples + 1);
-      const waveAttr = new Float32Array(samples + 1);
-
-      for (let i = 0; i <= samples; i++) {
-        const sNorm = i / samples;
-        const s = sNorm * perimLen;
-        let rx = 0;
-        let ry = 0;
-        let nx = 0;
-        let ny = 0;
-        if (s < wEdge) {
-          rx = -hw + s;
-          ry = hh;
-          nx = 0;
-          ny = 1;
-        } else if (s < wEdge + hEdge) {
-          rx = hw;
-          ry = hh - (s - wEdge);
-          nx = 1;
-          ny = 0;
-        } else if (s < 2 * wEdge + hEdge) {
-          rx = hw - (s - (wEdge + hEdge));
-          ry = -hh;
-          nx = 0;
-          ny = -1;
-        } else {
-          rx = -hw;
-          ry = -hh + (s - (2 * wEdge + hEdge));
-          nx = -1;
-          ny = 0;
-        }
-        const coilAngle = sNorm * Math.PI * 2 * coilTurns + phase;
-        const outWave = Math.cos(coilAngle);
-        const zWave = Math.sin(coilAngle);
-        const outOff = outWave >= 0 ? outWave * 0.17 : outWave * 0.06;
-        const zOff = zWave * 0.18;
-        positions[i * 3] = rx + nx * outOff;
-        positions[i * 3 + 1] = ry + ny * outOff;
-        positions[i * 3 + 2] = zOff;
-        tAttr[i] = sNorm;
-        waveAttr[i] = zWave;
-      }
-
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-      geo.setAttribute('aT', new THREE.BufferAttribute(tAttr, 1));
-      geo.setAttribute('aZ', new THREE.BufferAttribute(waveAttr, 1));
-
-      const mat = new THREE.ShaderMaterial({
-        uniforms: {
-          uTime: { value: 0 },
-          uOpacity: { value: 0 },
-          uColorA: { value: new THREE.Color('#38E8FF') },
-          uColorB: { value: new THREE.Color('#F2B95A') },
-          uStrand: { value: strand },
-        },
-        vertexShader: /* glsl */ `
-          attribute float aT;
-          attribute float aZ;
-          varying float vT;
-          varying float vZ;
-          void main() {
-            vT = aT;
-            vZ = aZ;
-            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-          }
-        `,
-        fragmentShader: /* glsl */ `
-          uniform float uTime;
-          uniform float uOpacity;
-          uniform vec3 uColorA;
-          uniform vec3 uColorB;
-          uniform float uStrand;
-          varying float vT;
-          varying float vZ;
-          void main() {
-            if (uOpacity <= 0.01) discard;
-            // Subtle wispy plasma wake fading cleanly in gaps so it feels like swarming energy, not rigid wire
-            float flow = 0.5 + 0.5 * sin((vT * 12.0 - uTime * 0.85 + uStrand * 0.5) * 6.2831853);
-            float comet = pow(0.5 + 0.5 * sin((vT * 3.0 - uTime * 0.36 + uStrand * 0.5) * 6.2831853), 5.0);
-            vec3 col = mix(uColorA, uColorB, flow * 0.6 + uStrand * 0.4);
-            col *= 1.15 + comet * 1.0;
-            float depthVis = mix(0.18, 1.0, smoothstep(-0.16, 0.12, vZ));
-            float alpha = uOpacity * depthVis * (0.14 + flow * 0.24 + comet * 0.48);
-            gl_FragColor = vec4(col, alpha);
-          }
-        `,
-        transparent: true,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      });
-
-      const line = new THREE.Line(geo, mat);
-      line.renderOrder = 322;
-      this.solarFlareRibbons.push(line);
-      this.solarFlareGroup.add(line);
     }
   }
 
@@ -1563,7 +1445,7 @@ export class SplatScene {
           side: THREE.DoubleSide,
         });
         const coverBorder = new THREE.Mesh(this.sharedBorderGeo, borderMat);
-        coverBorder.position.z = -0.025;
+        coverBorder.position.z = 0.012;
         const coverGroup = new THREE.Group();
         coverGroup.add(coverShadow);
         coverGroup.add(coverBorder);
@@ -2008,6 +1890,7 @@ export class SplatScene {
         uNodeTex: { value: this.stardustNodeTex },
         uTexWidth: { value: this.stardustTexWidth },
         uTime: { value: 0 },
+        uHeroIndex: { value: -1 },
       },
       transparent: true,
       depthWrite: false,
@@ -2016,7 +1899,8 @@ export class SplatScene {
 
     this.stardustPoints = new THREE.Points(geo, mat);
     this.stardustPoints.frustumCulled = false;
-    this.stardustPoints.renderOrder = 320;
+    // Render strictly BELOW revealed covers (20..301) so NO background node's stardust can EVER bleed through any cover!
+    this.stardustPoints.renderOrder = 12;
     this.scene.add(this.stardustPoints);
   }
 
@@ -2745,25 +2629,7 @@ export class SplatScene {
     if (this.stardustNodeTex && this.stardustPoints) {
       this.stardustNodeTex.needsUpdate = true;
       this.stardustPoints.material.uniforms.uTime.value = this.elapsed;
-    }
-
-    // Attach continuous glowing helical solar-flare ribbons cleanly around the active focused hero cover
-    if (heroNode && heroNode.kind !== 'stack' && this.introState === 'done') {
-      const ribbonVis = smoothstep(0.58, 0.9, heroNode.morphProgress) * heroNode.coverAlpha;
-      this.solarFlareGroup.visible = ribbonVis > 0.02;
-      this.solarFlareGroup.position.copy(heroNode.coverGroup.position);
-      this.solarFlareGroup.quaternion.copy(heroNode.coverGroup.quaternion);
-      this.solarFlareGroup.scale.copy(heroNode.coverGroup.scale);
-      const colA = new THREE.Color(heroNode.palette[0] || '#38E8FF').lerp(new THREE.Color('#38E8FF'), 0.25);
-      const colB = new THREE.Color(heroNode.palette[1] || '#F2B95A').lerp(new THREE.Color('#F2B95A'), 0.35);
-      for (const line of this.solarFlareRibbons) {
-        line.material.uniforms.uTime.value = this.elapsed;
-        line.material.uniforms.uOpacity.value = ribbonVis;
-        line.material.uniforms.uColorA.value.copy(colA);
-        line.material.uniforms.uColorB.value.copy(colB);
-      }
-    } else {
-      this.solarFlareGroup.visible = false;
+      this.stardustPoints.material.uniforms.uHeroIndex.value = heroIndex !== null ? heroIndex : -1;
     }
 
     // Update instanced Gaussian splats
@@ -2939,10 +2805,6 @@ export class SplatScene {
     for (const r of this.jarvisRings) {
       r.geometry.dispose();
       r.material.dispose();
-    }
-    for (const line of this.solarFlareRibbons) {
-      line.geometry.dispose();
-      line.material.dispose();
     }
     this.focusSphere.geometry.dispose();
     this.focusSphere.material.dispose();
