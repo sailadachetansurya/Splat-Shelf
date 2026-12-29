@@ -304,14 +304,16 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
     // Exact pixel location on the tilted floating cover face
     vec3 coverPos = r0.xyz + (r1.xyz * aTargetXY.x + r2.xyz * aTargetXY.y) * r2.w + r3.xyz * 0.03;
 
-    // Exact rectangular antline / beeline marching cleanly AROUND the cover border (never cutting over corners!)
-    float hw = 1.78;
-    float hh = 2.58;
+    // Exact rectangular border rail with 2 crisp continuous solar-flare coils wrapping IN & OUT of all 4 edges!
+    float hw = 1.66;
+    float hh = 2.46;
     float wEdge = hw * 2.0;
     float hEdge = hh * 2.0;
     float perimLen = 2.0 * (wEdge + hEdge);
-    // Uniform marching speed so every particle follows the exact same rectangular stream
-    float s = fract(delay + uTime * 0.085) * perimLen;
+    // 2 tight counter-phased solar-flare ribbons so every crest & trough reads as a continuous luminous loop
+    float strandPhase = step(0.5, fract(aSwirl.z * 3.71)) * 3.14159265;
+    float sNorm = fract(delay + uTime * 0.062);
+    float s = sNorm * perimLen;
     vec2 rectXY;
     vec2 outwardN;
     if (s < wEdge) {
@@ -327,10 +329,15 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
       rectXY = vec2(-hw, -hh + (s - (2.0 * wEdge + hEdge)));
       outwardN = vec2(-1.0, 0.0);
     }
-    // Tiny organic breadth around the rectangular rail (strictly outward so zero specks invade the cover face)
-    float outJitter = (0.04 + fract(aSwirl.z * 7.31) * 0.16) * r2.w;
-    float zJitter = sin(delay * 31.0 + uTime * 2.1) * 0.09 * r2.w;
-    vec3 auraPos = r0.xyz + r1.xyz * (rectXY.x * r2.w + outwardN.x * outJitter) + r2.xyz * (rectXY.y * r2.w + outwardN.y * outJitter) + r3.xyz * zJitter;
+
+    // Smooth solar-flare helical coil: arches outward past the frame (+0.44), dips briefly just inside edge (-0.15), loops behind/front in Z!
+    float coilTurns = 7.0;
+    float coilAngle = sNorm * 6.2831853 * coilTurns + strandPhase - uTime * 1.9;
+    float outWave = cos(coilAngle);
+    // Asymmetric amplitude: big dramatic outward solar flare crest, shallow inward kiss along border (never hits title text!)
+    float outOff = (outWave >= 0.0 ? outWave * 0.48 : outWave * 0.14) * r2.w;
+    float zOff = sin(coilAngle) * 0.42 * r2.w;
+    vec3 auraPos = r0.xyz + r1.xyz * (rectXY.x * r2.w + outwardN.x * outOff) + r2.xyz * (rectXY.y * r2.w + outwardN.y * outOff) + r3.xyz * zOff;
 
     // Stage 1 (0 -> 0.72): Cloud orbits inward along curl arc to assemble exact cover face
     float arc = sin(easeM * 3.14159265);
@@ -338,9 +345,8 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
     vec3 swirlVec = (r1.xyz * cos(swirlAngle) + r2.xyz * sin(swirlAngle)) * (arc * (1.15 + delay * 1.25));
     vec3 assembledPos = mix(cloudPos, coverPos, easeM) + swirlVec;
 
-    // Stage 2 (0.68 -> 1.0): Settled particles sweep outward into the living perimeter aura around the selected cover!
-    // On deselect (1.0 -> 0.0), this smoothly reverses: aura sweeps back inward across the cover and dissolves into the cloud.
-    float auraBlend = smoothstep(0.68, 1.0, morphRaw);
+    // Stage 2 (0.52 -> 0.86): Particles finish sweeping cleanly onto the helical solar-flare rail so the cover face is spotless fast!
+    float auraBlend = smoothstep(0.52, 0.86, morphRaw);
     float auraEase = auraBlend * auraBlend * (3.0 - 2.0 * auraBlend);
     vec3 finalPos = mix(assembledPos, auraPos, auraEase);
 
@@ -349,14 +355,17 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
 
     float dim = r1.w;
     float flash = r3.w;
-    float twinkle = 0.76 + 0.24 * sin(uTime * 3.2 + delay * 28.0);
-    float sizeFactor = mix(1.0, 1.4, arc) + flash * 0.9 + auraEase * 0.12;
+    float twinkle = 0.78 + 0.22 * sin(uTime * 3.2 + delay * 28.0);
+    // Genuine 3D wrap occlusion: hide particles that dip BEHIND the cover while keeping outer crests & front loops glowing!
+    float behindInside = (1.0 - smoothstep(-0.22, 0.12, sin(coilAngle))) * (1.0 - smoothstep(-0.08, 0.12, cos(coilAngle)));
+    float wrapVis = mix(1.0, 1.0 - behindInside * 0.92, auraEase);
+    float sizeFactor = mix(1.0, 1.4, arc) + flash * 0.9 + auraEase * (0.14 + max(0.0, sin(coilAngle)) * 0.28);
     gl_PointSize = clamp((1.15 + aSwirl.z * 1.45) * sizeFactor * (90.0 / max(-mvPos.z, 1.0)), 1.0, 16.0);
 
-    // Rich HDR glow during assembly/dissolve & flowing aura around the focused book
-    float hdrBoost = mix(1.25, 1.82, arc) + auraEase * 0.32 + flash * 1.6;
+    // Rich HDR glow on front loops & outward solar-flare crests
+    float hdrBoost = mix(1.25, 1.82, arc) + auraEase * (0.35 + max(0.0, sin(coilAngle)) * 0.45) + flash * 1.6;
     vColor = aColor * hdrBoost;
-    vAlpha = dim * twinkle * mix(0.68, 0.94, max(arc, auraEase * 0.78) + flash * 0.5);
+    vAlpha = dim * twinkle * wrapVis * mix(0.68, 0.96, max(arc, auraEase * 0.85) + flash * 0.5);
   }
 `;
 
@@ -539,6 +548,8 @@ export class SplatScene {
   private kNeighborSet = new Set<number>();
   private kNeighborLines: THREE.LineSegments<THREE.BufferGeometry, THREE.LineBasicMaterial>;
   private kNeighborLinePosAttr: THREE.BufferAttribute;
+  private solarFlareRibbons: Array<THREE.Line<THREE.BufferGeometry, THREE.ShaderMaterial>> = [];
+  private solarFlareGroup = new THREE.Group();
   private coverGroupRoot = new THREE.Group();
   private ambientPoints: THREE.Points;
 
@@ -723,6 +734,10 @@ export class SplatScene {
     this.scene.add(this.kNeighborLines);
 
     this.scene.add(this.coverGroupRoot);
+
+    // Continuous 3D glowing solar-flare helical ribbons coiling around all 4 edges of the focused cover
+    this.buildSolarFlareRibbons();
+    this.scene.add(this.solarFlareGroup);
 
     // Build J.A.R.V.I.S. pulsing event-horizon black hole intro
     this.buildJarvisBlackHole();
@@ -975,6 +990,119 @@ export class SplatScene {
           );
         }
       }
+    }
+  }
+
+  private buildSolarFlareRibbons() {
+    const hw = 1.66;
+    const hh = 2.46;
+    const wEdge = hw * 2.0;
+    const hEdge = hh * 2.0;
+    const perimLen = 2.0 * (wEdge + hEdge);
+    const samples = 420;
+    const coilTurns = 7.0;
+
+    for (let strand = 0; strand < 2; strand++) {
+      const phase = strand * Math.PI;
+      const positions = new Float32Array((samples + 1) * 3);
+      const tAttr = new Float32Array(samples + 1);
+      const waveAttr = new Float32Array(samples + 1);
+
+      for (let i = 0; i <= samples; i++) {
+        const sNorm = i / samples;
+        const s = sNorm * perimLen;
+        let rx = 0;
+        let ry = 0;
+        let nx = 0;
+        let ny = 0;
+        if (s < wEdge) {
+          rx = -hw + s;
+          ry = hh;
+          nx = 0;
+          ny = 1;
+        } else if (s < wEdge + hEdge) {
+          rx = hw;
+          ry = hh - (s - wEdge);
+          nx = 1;
+          ny = 0;
+        } else if (s < 2 * wEdge + hEdge) {
+          rx = hw - (s - (wEdge + hEdge));
+          ry = -hh;
+          nx = 0;
+          ny = -1;
+        } else {
+          rx = -hw;
+          ry = -hh + (s - (2 * wEdge + hEdge));
+          nx = -1;
+          ny = 0;
+        }
+        const coilAngle = sNorm * Math.PI * 2 * coilTurns + phase;
+        const outWave = Math.cos(coilAngle);
+        const zWave = Math.sin(coilAngle);
+        const outOff = outWave >= 0 ? outWave * 0.48 : outWave * 0.14;
+        const zOff = zWave * 0.42;
+        positions[i * 3] = rx + nx * outOff;
+        positions[i * 3 + 1] = ry + ny * outOff;
+        positions[i * 3 + 2] = zOff;
+        tAttr[i] = sNorm;
+        waveAttr[i] = zWave;
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geo.setAttribute('aT', new THREE.BufferAttribute(tAttr, 1));
+      geo.setAttribute('aZ', new THREE.BufferAttribute(waveAttr, 1));
+
+      const mat = new THREE.ShaderMaterial({
+        uniforms: {
+          uTime: { value: 0 },
+          uOpacity: { value: 0 },
+          uColorA: { value: new THREE.Color('#38E8FF') },
+          uColorB: { value: new THREE.Color('#F2B95A') },
+          uStrand: { value: strand },
+        },
+        vertexShader: /* glsl */ `
+          attribute float aT;
+          attribute float aZ;
+          varying float vT;
+          varying float vZ;
+          void main() {
+            vT = aT;
+            vZ = aZ;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform float uTime;
+          uniform float uOpacity;
+          uniform vec3 uColorA;
+          uniform vec3 uColorB;
+          uniform float uStrand;
+          varying float vT;
+          varying float vZ;
+          void main() {
+            if (uOpacity <= 0.01) discard;
+            // Flowing plasma pulses racing continuously around the helical coil
+            float flow = 0.5 + 0.5 * sin((vT * 6.0 - uTime * 0.55 + uStrand * 0.5) * 6.2831853);
+            float comet = pow(0.5 + 0.5 * sin((vT * 2.0 - uTime * 0.24 + uStrand * 0.5) * 6.2831853), 6.0);
+            vec3 col = mix(uColorA, uColorB, flow * 0.65 + uStrand * 0.35);
+            // Push comet crests into HDR so they bloom softly like solar plasma!
+            col *= 1.15 + comet * 1.1;
+            // Subtle back-loop dim so it feels genuinely wrapped behind/in-front of the cover edges
+            float depthVis = mix(0.28, 1.0, smoothstep(-0.35, 0.25, vZ));
+            float alpha = uOpacity * depthVis * (0.45 + flow * 0.35 + comet * 0.45);
+            gl_FragColor = vec4(col, alpha);
+          }
+        `,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
+
+      const line = new THREE.Line(geo, mat);
+      line.renderOrder = 322;
+      this.solarFlareRibbons.push(line);
+      this.solarFlareGroup.add(line);
     }
   }
 
@@ -2424,8 +2552,8 @@ export class SplatScene {
 
       const targetCoverAlpha = reveal * node.currentDim;
       node.coverAlpha += (targetCoverAlpha - node.coverAlpha) * (1 - Math.exp(-dt * (node.dissolveTimer > 0 ? 7.5 : 8.5)));
-      // Smoothly drive GPU stardust morph (0=orbiting stardust cloud, 1=assembled cover)
-      const morphSpeed = this.reducedMotion ? 10 : reveal > node.morphProgress ? 1.9 : 2.3;
+      // Smoothly drive GPU stardust morph (faster settle so focused cover clears completely in ~1s!)
+      const morphSpeed = this.reducedMotion ? 10 : reveal > node.morphProgress ? 3.2 : 2.6;
       node.morphProgress += (reveal - node.morphProgress) * (1 - Math.exp(-dt * morphSpeed));
       if (node.dissolveTimer > 0 && !isHero && !anchorNode) {
         node.dissolveTimer = Math.max(0, node.dissolveTimer - 0);
@@ -2621,6 +2749,25 @@ export class SplatScene {
       this.stardustPoints.material.uniforms.uTime.value = this.elapsed;
     }
 
+    // Attach continuous glowing helical solar-flare ribbons cleanly around the active focused hero cover
+    if (heroNode && heroNode.kind !== 'stack' && this.introState === 'done') {
+      const ribbonVis = smoothstep(0.58, 0.9, heroNode.morphProgress) * heroNode.coverAlpha;
+      this.solarFlareGroup.visible = ribbonVis > 0.02;
+      this.solarFlareGroup.position.copy(heroNode.coverGroup.position);
+      this.solarFlareGroup.quaternion.copy(heroNode.coverGroup.quaternion);
+      this.solarFlareGroup.scale.copy(heroNode.coverGroup.scale);
+      const colA = new THREE.Color(heroNode.palette[0] || '#38E8FF').lerp(new THREE.Color('#38E8FF'), 0.25);
+      const colB = new THREE.Color(heroNode.palette[1] || '#F2B95A').lerp(new THREE.Color('#F2B95A'), 0.35);
+      for (const line of this.solarFlareRibbons) {
+        line.material.uniforms.uTime.value = this.elapsed;
+        line.material.uniforms.uOpacity.value = ribbonVis;
+        line.material.uniforms.uColorA.value.copy(colA);
+        line.material.uniforms.uColorB.value.copy(colB);
+      }
+    } else {
+      this.solarFlareGroup.visible = false;
+    }
+
     // Update instanced Gaussian splats
     if (this.splatOffsetAttr && this.splatAlphaAttr && this.splatSizeAttr) {
       const offArr = this.splatOffsetAttr.array as Float32Array;
@@ -2794,6 +2941,10 @@ export class SplatScene {
     for (const r of this.jarvisRings) {
       r.geometry.dispose();
       r.material.dispose();
+    }
+    for (const line of this.solarFlareRibbons) {
+      line.geometry.dispose();
+      line.material.dispose();
     }
     this.focusSphere.geometry.dispose();
     this.focusSphere.material.dispose();
