@@ -3,12 +3,20 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import type { Book, BookStatus, BulkStack, HoverTarget, LayoutMode, SelectedEntity } from '../types';
 import { extractPaletteFromImage, hexToHsl } from '../lib/color';
 import { renderProceduralBookCover, renderProceduralStackCover } from '../lib/covers';
 import { STARDUST_COLS, STARDUST_COUNT, STARDUST_ROWS, sampleCoverToStardust } from '../lib/stardust';
 import type { StardustSample } from '../lib/stardust';
+import {
+  GRAIN_VIGNETTE_SHADER,
+  createAsteroidPbrMaps,
+  createDisplacedAsteroidGeometry,
+  createPaperPbrMaps,
+} from './cosmicTextures';
+import type { AsteroidPbrMaps, PaperPbrMaps } from './cosmicTextures';
 
 function statusToCode(status: BookStatus | undefined): number {
   switch (status) {
@@ -47,7 +55,7 @@ interface SceneNode {
   splatCount: number;
   stardustSlot: number;
   stardustSample: StardustSample | null;
-  coverMesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
+  coverMesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshStandardMaterial>;
   coverShadow: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
   coverBorder: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
   coverGroup: THREE.Group;
@@ -443,6 +451,32 @@ export class SplatScene {
   private renderer: THREE.WebGLRenderer;
   private composer: EffectComposer;
   private bloomPass: UnrealBloomPass;
+  private grainPass: ShaderPass;
+  private paperPbrMaps: PaperPbrMaps;
+  private asteroidPbrMaps: AsteroidPbrMaps;
+  private asteroids: Array<{
+    mesh: THREE.Mesh;
+    vel: THREE.Vector3;
+    rotVel: THREE.Vector3;
+    basePos: THREE.Vector3;
+  }> = [];
+  private meteors: Array<{
+    line: THREE.Line<THREE.BufferGeometry, THREE.LineBasicMaterial>;
+    pos: THREE.Vector3;
+    vel: THREE.Vector3;
+    life: number;
+    maxLife: number;
+    length: number;
+  }> = [];
+  private meteorCooldown = 1.6;
+  private pulsars: Array<{
+    mesh: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
+    timer: number;
+    duration: number;
+    cooldown: number;
+  }> = [];
+  private orbitMeta = new Map<string, { radius: number; angle: number; speed: number; yOff: number }>();
+  private orbitTiltAxis = new THREE.Vector3(0.32, 0, 0.94).normalize();
   private nebulaDome: THREE.Mesh<THREE.SphereGeometry, THREE.ShaderMaterial>;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
@@ -523,9 +557,6 @@ export class SplatScene {
   private accretionDisk: THREE.Mesh<THREE.RingGeometry, THREE.ShaderMaterial> | null = null;
   private jarvisRings: Array<THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>> = [];
   private shockwaveRing: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>;
-  private neuralCyan = new THREE.Color('#38E8FF');
-  private neuralCobalt = new THREE.Color('#4B6BFF');
-  private neuralGold = new THREE.Color('#F5C469');
   private brainGroup = new THREE.Group();
   private resizeObserver: ResizeObserver;
 
@@ -574,7 +605,25 @@ export class SplatScene {
       1.02  // threshold: strictly above LDR book cover white (1.0) -> zero cover glow!
     );
     this.composer.addPass(this.bloomPass);
+    // Procedural 35mm cinema grain + soft radial vignette (eliminates sky gradient banding)
+    this.grainPass = new ShaderPass(GRAIN_VIGNETTE_SHADER);
+    this.composer.addPass(this.grainPass);
     this.composer.addPass(new OutputPass());
+
+    // Subtle 3-point observatory lighting for PBR paper covers & rocky background asteroids
+    const ambientLight = new THREE.AmbientLight('#D8E2F5', 0.88);
+    this.scene.add(ambientLight);
+    const keyLight = new THREE.DirectionalLight('#FFEED4', 0.95);
+    keyLight.position.set(18, 22, 34);
+    this.scene.add(keyLight);
+    const rimLight = new THREE.DirectionalLight('#64C8FF', 0.55);
+    rimLight.position.set(-24, -10, -18);
+    this.scene.add(rimLight);
+
+    // Procedural PBR textures for tactile book jackets & drifting rocky asteroids
+    this.paperPbrMaps = createPaperPbrMaps();
+    this.asteroidPbrMaps = createAsteroidPbrMaps();
+    this.initBackgroundCosmicEvents();
 
     // Procedural Milky-Way cosmic backdrop dome
     this.nebulaDome = new THREE.Mesh(
@@ -705,15 +754,193 @@ export class SplatScene {
     return tex;
   }
 
-  private sampleOrbitPoint(idx: number, total: number, rng: () => number): THREE.Vector3 {
-    // Graceful gravitational accretion belt around the black hole event horizon
-    const t = idx / Math.max(total, 1);
-    const angle = t * Math.PI * 2 * 3 + rng() * 0.65;
-    const rad = 11.5 + Math.pow(rng(), 0.78) * 16.0;
-    const tiltY = (rng() - 0.5) * 2.2 + Math.sin(angle * 2) * 0.65;
-    const p = new THREE.Vector3(Math.cos(angle) * rad, tiltY, Math.sin(angle) * rad);
-    p.applyAxisAngle(new THREE.Vector3(0.32, 0, 0.94).normalize(), 0.36);
-    return p;
+  private initBackgroundCosmicEvents() {
+    const rng = mulberry32(7731);
+
+    // 1. Tumbling rocky PBR asteroids drifting lazily across far cosmic depth planes
+    for (let i = 0; i < 6; i++) {
+      const geo = createDisplacedAsteroidGeometry(i * 4.7 + 1.2);
+      const mat = new THREE.MeshStandardMaterial({
+        map: this.asteroidPbrMaps.map,
+        bumpMap: this.asteroidPbrMaps.bumpMap,
+        bumpScale: 0.14,
+        roughnessMap: this.asteroidPbrMaps.roughnessMap,
+        roughness: 0.92,
+        metalness: 0.14,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      const scale = 0.75 + rng() * 1.45;
+      mesh.scale.setScalar(scale);
+      const basePos = new THREE.Vector3(
+        (rng() - 0.5) * 96,
+        (rng() - 0.5) * 48,
+        -46 - rng() * 34
+      );
+      mesh.position.copy(basePos);
+      this.scene.add(mesh);
+      this.asteroids.push({
+        mesh,
+        basePos,
+        vel: new THREE.Vector3(
+          (rng() > 0.5 ? 1 : -1) * (1.2 + rng() * 1.9),
+          (rng() - 0.5) * 0.65,
+          (rng() - 0.5) * 0.4
+        ),
+        rotVel: new THREE.Vector3(
+          (rng() - 0.5) * 0.48,
+          (rng() - 0.5) * 0.55,
+          (rng() - 0.5) * 0.35
+        ),
+      });
+    }
+
+    // 2. Pool of 3 shooting comets / meteors slicing diagonally across the night sky
+    for (let i = 0; i < 3; i++) {
+      const posArr = new Float32Array(2 * 3);
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+      const mat = new THREE.LineBasicMaterial({
+        color: i === 0 ? '#FFE8C2' : '#B8ECFF',
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const line = new THREE.Line(geo, mat);
+      line.frustumCulled = false;
+      this.scene.add(line);
+      this.meteors.push({
+        line,
+        pos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        life: 0,
+        maxLife: 1,
+        length: 8,
+      });
+    }
+
+    // 3. Subtle distant pulsar star flares blooming gently in the outer sky
+    for (let i = 0; i < 3; i++) {
+      const mat = new THREE.ShaderMaterial({
+        uniforms: {
+          uIntensity: { value: 0 },
+          uColor: { value: new THREE.Color(i === 0 ? '#8BE8FF' : i === 1 ? '#FFD89A' : '#B6A8FF') },
+        },
+        vertexShader: /* glsl */ `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          varying vec2 vUv;
+          uniform float uIntensity;
+          uniform vec3 uColor;
+          void main() {
+            if (uIntensity <= 0.01) discard;
+            vec2 d = (vUv - 0.5) * 2.0;
+            float r = length(d);
+            float core = exp(-r * r * 28.0);
+            float spikeX = exp(-abs(d.y) * 26.0) * exp(-abs(d.x) * 3.8);
+            float spikeY = exp(-abs(d.x) * 26.0) * exp(-abs(d.y) * 3.8);
+            float val = (core + (spikeX + spikeY) * 0.55) * uIntensity;
+            gl_FragColor = vec4(uColor * (1.5 + val * 0.9), val);
+          }
+        `,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
+      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(9.0, 9.0), mat);
+      mesh.position.set((rng() - 0.5) * 110, (rng() - 0.5) * 56, -68 - rng() * 28);
+      this.scene.add(mesh);
+      this.pulsars.push({
+        mesh,
+        timer: 0,
+        duration: 2.8 + rng() * 1.6,
+        cooldown: 2.0 + i * 3.2 + rng() * 2.5,
+      });
+    }
+  }
+
+  private updateBackgroundCosmicEvents(dt: number) {
+    if (this.reducedMotion) return;
+
+    // Drift & tumble distant PBR rocky asteroids
+    for (const ast of this.asteroids) {
+      ast.mesh.position.addScaledVector(ast.vel, dt);
+      ast.mesh.rotation.x += ast.rotVel.x * dt;
+      ast.mesh.rotation.y += ast.rotVel.y * dt;
+      ast.mesh.rotation.z += ast.rotVel.z * dt;
+      if (ast.mesh.position.x > 64) ast.mesh.position.x = -64;
+      if (ast.mesh.position.x < -64) ast.mesh.position.x = 64;
+      if (ast.mesh.position.y > 38) ast.mesh.position.y = -38;
+      if (ast.mesh.position.y < -38) ast.mesh.position.y = 38;
+    }
+
+    // Spawn periodic shooting meteors / comets across background
+    this.meteorCooldown -= dt;
+    if (this.meteorCooldown <= 0) {
+      const slot = this.meteors.find((m) => m.life <= 0);
+      if (slot) {
+        const startRight = Math.random() > 0.45;
+        slot.pos.set(
+          startRight ? 58 + Math.random() * 22 : -58 - Math.random() * 22,
+          24 + Math.random() * 26,
+          -42 - Math.random() * 32
+        );
+        const speed = 38 + Math.random() * 26;
+        slot.vel.set(
+          (startRight ? -1 : 1) * speed,
+          -(12 + Math.random() * 18),
+          (Math.random() - 0.5) * 6
+        );
+        slot.maxLife = 1.35 + Math.random() * 0.9;
+        slot.life = slot.maxLife;
+        slot.length = 7 + Math.random() * 7;
+      }
+      this.meteorCooldown = 2.6 + Math.random() * 4.4;
+    }
+
+    for (const m of this.meteors) {
+      if (m.life <= 0) {
+        m.line.material.opacity = 0;
+        continue;
+      }
+      m.life -= dt;
+      m.pos.addScaledVector(m.vel, dt);
+      const t = Math.max(0, m.life / m.maxLife);
+      const dir = m.vel.clone().normalize();
+      const tail = m.pos.clone().addScaledVector(dir, -m.length);
+      const attr = m.line.geometry.getAttribute('position') as THREE.BufferAttribute;
+      attr.setXYZ(0, tail.x, tail.y, tail.z);
+      attr.setXYZ(1, m.pos.x, m.pos.y, m.pos.z);
+      attr.needsUpdate = true;
+      m.line.material.opacity = Math.sin(t * Math.PI) * 0.88;
+    }
+
+    // Gentle distant pulsar cross-flares
+    for (const p of this.pulsars) {
+      p.mesh.quaternion.copy(this.camera.quaternion);
+      if (p.cooldown > 0) {
+        p.cooldown -= dt;
+        p.mesh.material.uniforms.uIntensity.value = 0;
+      } else {
+        p.timer += dt;
+        const t = Math.min(1, p.timer / p.duration);
+        p.mesh.material.uniforms.uIntensity.value = Math.sin(t * Math.PI) * 0.82;
+        if (t >= 1) {
+          p.timer = 0;
+          p.cooldown = 5.5 + Math.random() * 6.5;
+          p.mesh.position.set(
+            (Math.random() - 0.5) * 112,
+            (Math.random() - 0.5) * 56,
+            -68 - Math.random() * 28
+          );
+        }
+      }
+    }
   }
 
   private buildJarvisBlackHole() {
@@ -1027,6 +1254,7 @@ export class SplatScene {
 
     const result = new Map<string, Record<LayoutMode, THREE.Vector3>>();
     this.brainPosMap.clear();
+    this.orbitMeta.clear();
     items.forEach((it, idx) => {
       result.set(it.key, {
         chaos: chaosMap.get(it.key)!,
@@ -1034,7 +1262,16 @@ export class SplatScene {
         chromatic: chromMap.get(it.key)!,
       });
       const brng = mulberry32(hashString(`br:${it.key}`));
-      this.brainPosMap.set(it.key, this.sampleOrbitPoint(idx, n, brng));
+      const t = idx / Math.max(n, 1);
+      const angle = t * Math.PI * 2 * 3 + brng() * 0.65;
+      const radius = 12.0 + Math.pow(brng(), 0.78) * 16.5;
+      const yOff = (brng() - 0.5) * 2.2 + Math.sin(angle * 2) * 0.55;
+      // Keplerian angular velocity: inner orbits revolve gracefully faster than outer belt
+      const speed = (0.36 / Math.pow(radius / 12.0, 0.75)) * (brng() > 0.15 ? 1 : 0.85);
+      this.orbitMeta.set(it.key, { radius, angle, speed, yOff });
+      const p = new THREE.Vector3(Math.cos(angle) * radius, yOff, Math.sin(angle) * radius);
+      p.applyAxisAngle(this.orbitTiltAxis, 0.36);
+      this.brainPosMap.set(it.key, p);
     });
     return result;
   }
@@ -1126,7 +1363,13 @@ export class SplatScene {
         }
         nextNodes.push(existing);
       } else {
-        const mat = new THREE.MeshBasicMaterial({
+        const mat = new THREE.MeshStandardMaterial({
+          color: new THREE.Color('#DEDEDE'),
+          bumpMap: this.paperPbrMaps.bumpMap,
+          bumpScale: 0.018,
+          roughnessMap: this.paperPbrMaps.roughnessMap,
+          roughness: 0.78,
+          metalness: 0.04,
           transparent: true,
           opacity: 0,
           side: THREE.DoubleSide,
@@ -1971,8 +2214,19 @@ export class SplatScene {
         r.rotation.z += dt * (r.material.uniforms.uSpeed.value as number) * 0.5;
       }
       for (const n of this.nodes) {
-        const bp = this.brainPosMap.get(n.key);
-        if (bp) n.pos.lerp(bp, 1 - Math.exp(-dt * 4));
+        const orb = this.orbitMeta.get(n.key);
+        if (orb) {
+          if (!this.reducedMotion) orb.angle += orb.speed * dt;
+          this.tempVec.set(
+            Math.cos(orb.angle) * orb.radius,
+            orb.yOff + Math.sin(this.elapsed * 0.8 + orb.angle) * 0.25,
+            Math.sin(orb.angle) * orb.radius
+          );
+          this.tempVec.applyAxisAngle(this.orbitTiltAxis, 0.36);
+          n.pos.lerp(this.tempVec, 1 - Math.exp(-dt * 5));
+          // Keep brainPosMap synced so explosion blasts from exact live revolving orbit position!
+          this.brainPosMap.set(n.key, n.pos.clone());
+        }
       }
       this.bloomPass.strength = 0.42 + Math.sin(this.elapsed * 2.1) * 0.06;
     } else if (this.introState === 'exploding') {
@@ -2416,13 +2670,16 @@ export class SplatScene {
         pArr[vIdx + 5] = nb.pos.z;
 
         const dim = Math.min(na.currentDim, nb.currentDim);
-        let alpha = (this.introState === 'brain' ? 0.52 : anchorNode ? 0.18 : 0.42) * dim;
+        // Hide wireframe constellation net completely during the black hole intro so it stays spotless!
+        let alpha = 0;
         if (this.introState === 'brain') {
-          const pulse = Math.pow(0.5 + 0.5 * Math.sin(this.elapsed * 3.2 + e * 0.41), 4);
-          this.tempColor.copy(this.neuralCobalt).lerp(this.neuralCyan, 0.5 + pulse * 0.5);
-          if (na.pos.x * nb.pos.x < 0) this.tempColor.lerp(this.neuralGold, 0.55);
-          alpha = (0.28 + pulse * 0.58) * dim;
+          alpha = 0;
+        } else if (this.introState === 'exploding') {
+          const bt = Math.max(0, Math.min(1, (this.explodeTime - 0.34) / 2.1));
+          alpha = smoothstep(0.42, 0.95, bt) * 0.42 * dim;
+          this.tempColor.copy(this.slateEdgeColor);
         } else {
+          alpha = (anchorNode ? 0.18 : 0.42) * dim;
           this.tempColor.copy(this.slateEdgeColor);
         }
 
@@ -2455,6 +2712,8 @@ export class SplatScene {
 
     this.ambientPoints.rotation.y += this.reducedMotion ? 0 : dt * 0.008;
     this.nebulaDome.material.uniforms.uTime.value = this.elapsed;
+    this.grainPass.uniforms.uTime.value = this.elapsed;
+    this.updateBackgroundCosmicEvents(dt);
 
     this.composer.render();
   };
@@ -2502,6 +2761,23 @@ export class SplatScene {
     this.shockwaveRing.geometry.dispose();
     this.shockwaveRing.material.dispose();
     this.composer.dispose();
+    this.paperPbrMaps.bumpMap.dispose();
+    this.paperPbrMaps.roughnessMap.dispose();
+    this.asteroidPbrMaps.map.dispose();
+    this.asteroidPbrMaps.bumpMap.dispose();
+    this.asteroidPbrMaps.roughnessMap.dispose();
+    for (const ast of this.asteroids) {
+      ast.mesh.geometry.dispose();
+      (ast.mesh.material as THREE.Material).dispose();
+    }
+    for (const m of this.meteors) {
+      m.line.geometry.dispose();
+      m.line.material.dispose();
+    }
+    for (const p of this.pulsars) {
+      p.mesh.geometry.dispose();
+      p.mesh.material.dispose();
+    }
     this.sharedCoverGeo.dispose();
     this.sharedShadowGeo.dispose();
     this.sharedBorderGeo.dispose();
