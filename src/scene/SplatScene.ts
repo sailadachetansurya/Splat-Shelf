@@ -304,12 +304,33 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
     // Exact pixel location on the tilted floating cover face
     vec3 coverPos = r0.xyz + (r1.xyz * aTargetXY.x + r2.xyz * aTargetXY.y) * r2.w + r3.xyz * 0.03;
 
-    // Flowing elliptical stardust halo orbiting gracefully AROUND the settled cover perimeter (never speckling the face!)
-    float auraAngle = delay * 6.2831853 + uTime * (0.34 + aSwirl.y * 0.75);
-    float rx = (1.90 + sin(delay * 19.0 + uTime * 0.8) * 0.22) * r2.w;
-    float ry = (2.74 + cos(delay * 13.0 + uTime * 0.65) * 0.24) * r2.w;
-    float rz = sin(auraAngle * 2.0 + delay * 11.0) * 0.55 * r2.w;
-    vec3 auraPos = r0.xyz + r1.xyz * (cos(auraAngle) * rx) + r2.xyz * (sin(auraAngle) * ry) + r3.xyz * rz;
+    // Exact rectangular antline / beeline marching cleanly AROUND the cover border (never cutting over corners!)
+    float hw = 1.78;
+    float hh = 2.58;
+    float wEdge = hw * 2.0;
+    float hEdge = hh * 2.0;
+    float perimLen = 2.0 * (wEdge + hEdge);
+    // Uniform marching speed so every particle follows the exact same rectangular stream
+    float s = fract(delay + uTime * 0.085) * perimLen;
+    vec2 rectXY;
+    vec2 outwardN;
+    if (s < wEdge) {
+      rectXY = vec2(-hw + s, hh);
+      outwardN = vec2(0.0, 1.0);
+    } else if (s < wEdge + hEdge) {
+      rectXY = vec2(hw, hh - (s - wEdge));
+      outwardN = vec2(1.0, 0.0);
+    } else if (s < 2.0 * wEdge + hEdge) {
+      rectXY = vec2(hw - (s - (wEdge + hEdge)), -hh);
+      outwardN = vec2(0.0, -1.0);
+    } else {
+      rectXY = vec2(-hw, -hh + (s - (2.0 * wEdge + hEdge)));
+      outwardN = vec2(-1.0, 0.0);
+    }
+    // Tiny organic breadth around the rectangular rail (strictly outward so zero specks invade the cover face)
+    float outJitter = (0.04 + fract(aSwirl.z * 7.31) * 0.16) * r2.w;
+    float zJitter = sin(delay * 31.0 + uTime * 2.1) * 0.09 * r2.w;
+    vec3 auraPos = r0.xyz + r1.xyz * (rectXY.x * r2.w + outwardN.x * outJitter) + r2.xyz * (rectXY.y * r2.w + outwardN.y * outJitter) + r3.xyz * zJitter;
 
     // Stage 1 (0 -> 0.72): Cloud orbits inward along curl arc to assemble exact cover face
     float arc = sin(easeM * 3.14159265);
@@ -866,6 +887,7 @@ export class SplatScene {
         blending: THREE.AdditiveBlending,
       });
       const mesh = new THREE.Mesh(new THREE.PlaneGeometry(9.0, 9.0), mat);
+      mesh.renderOrder = -2;
       mesh.position.set((rng() - 0.5) * 110, (rng() - 0.5) * 56, -68 - rng() * 28);
       this.scene.add(mesh);
       this.pulsars.push({
