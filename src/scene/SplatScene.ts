@@ -282,6 +282,7 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
   uniform float uTexWidth;
   uniform float uTime;
   uniform float uHeroIndex;
+  uniform float uOnlyHero;
 
   varying vec3 vColor;
   varying float vAlpha;
@@ -295,6 +296,20 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
     }
 
     bool isHero = abs(aNodeIndex - uHeroIndex) < 0.5;
+    // Two-pass isolation: base pass (renderOrder=12) skips hero so zero bleed-through;
+    // hero pass (renderOrder=305) draws ONLY the focused hero during assembly & border swarm.
+    if (uOnlyHero > 0.5 && !isHero) {
+      vAlpha = 0.0;
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+      return;
+    }
+    if (uOnlyHero < 0.5 && isHero) {
+      vAlpha = 0.0;
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+      return;
+    }
     float u = (aNodeIndex + 0.5) / uTexWidth;
     vec4 r0 = texture2D(uNodeTex, vec2(u, 0.125)); // xyz=worldPos, w=morph(0..1)
     vec4 r1 = texture2D(uNodeTex, vec2(u, 0.375)); // xyz=coverRight, w=dim
@@ -361,8 +376,8 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
     vec3 swirlVec = (r1.xyz * cos(swirlAngle) + r2.xyz * sin(swirlAngle)) * (arc * (1.15 + delay * 1.15));
     vec3 assembledPos = mix(cloudPos, coverPos, easeM) + swirlVec;
 
-    // ONLY the focused hero book settles into the rectangular border swarm; neighbors cleanly fade out their stardust!
-    float swarmBlend = isHero ? smoothstep(0.45, 0.85, morphRaw) : 0.0;
+    // ONLY the focused hero settles into the rectangular border swarm AFTER the cover materializes!
+    float swarmBlend = isHero ? smoothstep(0.72, 0.98, morphRaw) : 0.0;
     vec3 finalPos = mix(assembledPos, swarmPos, swarmBlend * swarmBlend * (3.0 - 2.0 * swarmBlend));
 
     vec4 mvPos = modelViewMatrix * vec4(finalPos, 1.0);
@@ -371,8 +386,8 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
     float dim = r1.w;
     float flash = r3.w;
     float twinkle = 0.76 + 0.24 * sin(uTime * 3.2 + delay * 28.0);
-    // Cleanly fade out stardust for settled non-hero neighbor covers so they stay pristine like before
-    float neighborFade = isHero ? 1.0 : (1.0 - smoothstep(0.55, 0.92, morphRaw));
+    // Cleanly fade out stardust for settled non-hero neighbor covers so they stay pristine
+    float neighborFade = isHero ? 1.0 : (1.0 - smoothstep(0.70, 0.96, morphRaw));
     float sizeFactor = mix(1.0, 1.38, arc) + flash * 0.9 + swarmBlend * 0.16;
     gl_PointSize = clamp((1.15 + aSwirl.z * 1.48) * sizeFactor * (92.0 / max(-mvPos.z, 1.0)), 1.0, 16.0);
 
@@ -611,6 +626,7 @@ export class SplatScene {
   private anchorDotAlphaAttr: THREE.BufferAttribute | null = null;
   private anchorDotSizeAttr: THREE.BufferAttribute | null = null;
   private stardustPoints: THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial> | null = null;
+  private stardustHeroPoints: THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial> | null = null;
   private stardustColorAttr: THREE.BufferAttribute | null = null;
   private stardustWeightAttr: THREE.BufferAttribute | null = null;
   private stardustNodeTex: THREE.DataTexture | null = null;
@@ -1892,6 +1908,11 @@ export class SplatScene {
   }
 
   private rebuildStardust() {
+    if (this.stardustHeroPoints) {
+      this.scene.remove(this.stardustHeroPoints);
+      this.stardustHeroPoints.material.dispose();
+      this.stardustHeroPoints = null;
+    }
     if (this.stardustPoints) {
       this.scene.remove(this.stardustPoints);
       this.stardustPoints.geometry.dispose();
@@ -1991,6 +2012,7 @@ export class SplatScene {
         uTexWidth: { value: this.stardustTexWidth },
         uTime: { value: 0 },
         uHeroIndex: { value: -1 },
+        uOnlyHero: { value: 0.0 },
       },
       transparent: true,
       depthWrite: false,
@@ -1999,9 +2021,24 @@ export class SplatScene {
 
     this.stardustPoints = new THREE.Points(geo, mat);
     this.stardustPoints.frustumCulled = false;
-    // Render strictly BELOW revealed covers (20..301) so NO background node's stardust can EVER bleed through any cover!
+    // Base pass renders strictly BELOW revealed covers (20..301) so NO background node's stardust can bleed through!
     this.stardustPoints.renderOrder = 12;
     this.scene.add(this.stardustPoints);
+
+    // Lightweight second pass sharing the exact same BufferGeometry strictly for the focused hero during assembly/border swarm
+    const heroMat = mat.clone();
+    heroMat.uniforms = {
+      uNodeTex: { value: this.stardustNodeTex },
+      uTexWidth: { value: this.stardustTexWidth },
+      uTime: { value: 0 },
+      uHeroIndex: { value: -1 },
+      uOnlyHero: { value: 1.0 },
+    };
+    heroMat.depthTest = false;
+    this.stardustHeroPoints = new THREE.Points(geo, heroMat);
+    this.stardustHeroPoints.frustumCulled = false;
+    this.stardustHeroPoints.renderOrder = 305;
+    this.scene.add(this.stardustHeroPoints);
   }
 
   private writeNodeStardustColors(node: SceneNode) {
@@ -2673,8 +2710,8 @@ export class SplatScene {
 
       const targetCoverAlpha = reveal * node.currentDim;
       node.coverAlpha += (targetCoverAlpha - node.coverAlpha) * (1 - Math.exp(-dt * (node.dissolveTimer > 0 ? 7.5 : 8.5)));
-      // Smoothly drive GPU stardust morph (faster settle so focused cover clears completely in ~1s!)
-      const morphSpeed = this.reducedMotion ? 10 : reveal > node.morphProgress ? 3.2 : 2.6;
+      // Smoothly drive GPU stardust morph (unmistakable cover-forming assembly before solid fade-in)
+      const morphSpeed = this.reducedMotion ? 10 : reveal > node.morphProgress ? 1.45 : 1.45;
       node.morphProgress += (reveal - node.morphProgress) * (1 - Math.exp(-dt * morphSpeed));
       if (node.dissolveTimer > 0 && !isHero && !anchorNode) {
         node.dissolveTimer = Math.max(0, node.dissolveTimer - 0);
@@ -2793,8 +2830,8 @@ export class SplatScene {
         }
         node.coverMesh.material.depthWrite = !forceNoDepth;
 
-        // Solid cover texture fades cleanly in once the stardust particles have converged into its silhouette!
-        const coverSolidAlpha = smoothstep(0.32, 0.78, node.morphProgress) * node.coverAlpha;
+        // Solid cover texture fades cleanly in once the stardust particles have formed its image!
+        const coverSolidAlpha = smoothstep(0.58, 0.90, node.morphProgress) * node.coverAlpha;
         const neighborQuiet = heroNode && !isHero && !isHovered ? 0.86 : 1.0;
         node.coverMesh.material.opacity = (node.isUnread ? 0.84 : node.isPlanned ? 0.90 : 1.0) * coverSolidAlpha * neighborQuiet;
         // Calibrated self-illumination: dark covers read vibrantly & fully formed while white titles stay strictly < 1.02 bloom threshold
@@ -2867,8 +2904,13 @@ export class SplatScene {
 
     if (this.stardustNodeTex && this.stardustPoints) {
       this.stardustNodeTex.needsUpdate = true;
+      const heroVal = heroIndex !== null ? heroIndex : -1;
       this.stardustPoints.material.uniforms.uTime.value = this.elapsed;
-      this.stardustPoints.material.uniforms.uHeroIndex.value = heroIndex !== null ? heroIndex : -1;
+      this.stardustPoints.material.uniforms.uHeroIndex.value = heroVal;
+      if (this.stardustHeroPoints) {
+        this.stardustHeroPoints.material.uniforms.uTime.value = this.elapsed;
+        this.stardustHeroPoints.material.uniforms.uHeroIndex.value = heroVal;
+      }
     }
 
     // Update instanced Gaussian splats
@@ -3045,6 +3087,9 @@ export class SplatScene {
     if (this.anchorDots) {
       this.anchorDots.geometry.dispose();
       this.anchorDots.material.dispose();
+    }
+    if (this.stardustHeroPoints) {
+      this.stardustHeroPoints.material.dispose();
     }
     if (this.stardustPoints) {
       this.stardustPoints.geometry.dispose();
