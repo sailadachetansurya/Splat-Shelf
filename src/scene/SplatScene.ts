@@ -82,6 +82,7 @@ export interface SplatSceneCallbacks {
   onFocusChange: (focus: { kind: 'book' | 'stack'; id: string; nearbyCount: number } | null) => void;
   onSelect: (entity: SelectedEntity) => void;
   onPaletteExtracted: (bookId: string, palette: string[]) => void;
+  onIntroStart?: () => void;
   onIntroComplete?: () => void;
 }
 
@@ -465,13 +466,17 @@ export class SplatScene {
   private meshColorAttr: THREE.BufferAttribute | null = null;
   private meshAlphaAttr: THREE.BufferAttribute | null = null;
 
-  private focusRing: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>;
+  private focusSphere: THREE.LineSegments<THREE.EdgesGeometry, THREE.LineBasicMaterial>;
+  private focusSphereRadius = 10;
+  private kNeighborSet = new Set<number>();
+  private kNeighborLines: THREE.LineSegments<THREE.BufferGeometry, THREE.LineBasicMaterial>;
+  private kNeighborLinePosAttr: THREE.BufferAttribute;
   private coverGroupRoot = new THREE.Group();
   private ambientPoints: THREE.Points;
 
   private layoutMode: LayoutMode = 'clustered';
   private layoutLerpT = 1;
-  private focusRadius = 11.5;
+  private kNeighbors = 6;
   private focusedNodeIndex: number | null = null;
   private selectedNodeIndex: number | null = null;
   private hoveredNodeIndex: number | null = null;
@@ -510,17 +515,17 @@ export class SplatScene {
   private stardustTexWidth = 256;
   private inspectorOpen = false;
 
-  // --- High-Tech Neural Brain Intro → Supernova Explosion → Oort Cloud ---
+  // --- J.A.R.V.I.S. Pulsing Arc-Core & Event-Horizon Black Hole Intro ---
   private introState: 'brain' | 'exploding' | 'done' = 'brain';
   private explodeTime = 0;
   private brainPosMap = new Map<string, THREE.Vector3>();
-  private brainShellPoints: THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial> | null = null;
-  private brainShellLines: THREE.LineSegments<THREE.BufferGeometry, THREE.ShaderMaterial> | null = null;
+  private blackHoleCore: THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial> | null = null;
+  private accretionDisk: THREE.Mesh<THREE.RingGeometry, THREE.ShaderMaterial> | null = null;
+  private jarvisRings: Array<THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>> = [];
   private shockwaveRing: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>;
-  private neuralCyan = new THREE.Color('#3FE3FF');
+  private neuralCyan = new THREE.Color('#38E8FF');
   private neuralCobalt = new THREE.Color('#4B6BFF');
-  private neuralGold = new THREE.Color('#FFE09A');
-  private brainScale = 1;
+  private neuralGold = new THREE.Color('#F5C469');
   private brainGroup = new THREE.Group();
   private resizeObserver: ResizeObserver;
 
@@ -604,23 +609,40 @@ export class SplatScene {
     this.ambientPoints = this.createAmbientDust();
     this.scene.add(this.ambientPoints);
 
-    // Razor-thin focus halo ring
-    this.focusRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.986, 1.0, 96),
-      new THREE.MeshBasicMaterial({
+    // Subtle 3D geodesic wireframe sphere sized dynamically around the K nearest neighbors
+    this.focusSphere = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.IcosahedronGeometry(1, 2)),
+      new THREE.LineBasicMaterial({
         color: '#D4A359',
         transparent: true,
         opacity: 0,
-        side: THREE.DoubleSide,
         depthWrite: false,
       })
     );
-    this.scene.add(this.focusRing);
+    this.scene.add(this.focusSphere);
+
+    // Direct hairline brass filaments linking the focused node strictly to its K nearest neighbors
+    const kMax = 24;
+    const kPosArr = new Float32Array(kMax * 2 * 3);
+    this.kNeighborLinePosAttr = new THREE.BufferAttribute(kPosArr, 3);
+    const kGeo = new THREE.BufferGeometry();
+    kGeo.setAttribute('position', this.kNeighborLinePosAttr);
+    kGeo.setDrawRange(0, 0);
+    this.kNeighborLines = new THREE.LineSegments(
+      kGeo,
+      new THREE.LineBasicMaterial({
+        color: '#E8B86A',
+        transparent: true,
+        opacity: 0.42,
+        depthWrite: false,
+      })
+    );
+    this.scene.add(this.kNeighborLines);
 
     this.scene.add(this.coverGroupRoot);
 
-    // Build high-tech 3D neural brain cortical shell + synaptic wireframe + supernova shockwave
-    this.buildBrainIntroGeometry();
+    // Build J.A.R.V.I.S. pulsing event-horizon black hole intro
+    this.buildJarvisBlackHole();
     this.scene.add(this.brainGroup);
 
     this.shockwaveRing = new THREE.Mesh(
@@ -636,8 +658,8 @@ export class SplatScene {
     );
     this.scene.add(this.shockwaveRing);
 
-    // Pull slightly back at dramatic 3/4 angle for razor-sharp holographic neural brain framing
-    this.camera.position.set(22, 8, 44);
+    // Dramatic slight 3/4 pitch showcasing the glowing accretion disk & concentric JARVIS rings
+    this.camera.position.set(0, 12, 34);
 
     this.bindEvents();
 
@@ -683,142 +705,160 @@ export class SplatScene {
     return tex;
   }
 
-  private sampleBrainPoint(u: number, v: number, hemisphere: number, isCerebellum: boolean, rng: () => number): THREE.Vector3 {
-    const theta = u * Math.PI * 2;
-    const phi = Math.acos(2 * v - 1);
-    let sx = Math.sin(phi) * Math.cos(theta);
-    let sy = Math.sin(phi) * Math.sin(theta);
-    let sz = Math.cos(phi);
-
-    if (isCerebellum) {
-      // Distinct tucked cerebellum at lower posterior brain
-      return new THREE.Vector3(
-        hemisphere * (2.6 + Math.abs(sx) * 2.2) + sx * 1.1,
-        -4.9 + sy * 2.1,
-        -5.8 + sz * 2.5
-      );
-    }
-
-    // Cerebral hemisphere proportions: elongated front-to-back, domed top, flat base
-    sx = Math.abs(sx);
-    let x = hemisphere * (0.95 + sx * 6.9);
-    let y = sy * 6.1;
-    let z = sz * 9.8;
-
-    // Tuck lower inner temporal lobe subtly outward & forward
-    if (y < 0.4) {
-      y *= 0.68;
-      if (z > -2.8 && z < 4.4) {
-        x += hemisphere * (0.4 - y * 0.16) * 0.75;
-        y -= 0.7;
-      }
-    }
-    if (z > 4.0) {
-      x *= 1.0 - (z - 4.0) * 0.032;
-    }
-
-    // Cortical fold ripples (gyri & sulci)
-    const fold =
-      0.94 +
-      0.085 * Math.sin(x * 0.95 + z * 0.72) * Math.cos(y * 1.05 - z * 0.55) +
-      0.045 * Math.sin(z * 1.65 - x * 1.2) +
-      (rng() - 0.5) * 0.04;
-
-    return new THREE.Vector3(x * fold, (y + 1.1) * fold, z * fold);
+  private sampleOrbitPoint(idx: number, total: number, rng: () => number): THREE.Vector3 {
+    // Graceful gravitational accretion belt around the black hole event horizon
+    const t = idx / Math.max(total, 1);
+    const angle = t * Math.PI * 2 * 3 + rng() * 0.65;
+    const rad = 11.5 + Math.pow(rng(), 0.78) * 16.0;
+    const tiltY = (rng() - 0.5) * 2.2 + Math.sin(angle * 2) * 0.65;
+    const p = new THREE.Vector3(Math.cos(angle) * rad, tiltY, Math.sin(angle) * rad);
+    p.applyAxisAngle(new THREE.Vector3(0.32, 0, 0.94).normalize(), 0.36);
+    return p;
   }
 
-  private buildBrainIntroGeometry() {
-    const rng = mulberry32(90210);
-    const total = 440;
-    const pts: THREE.Vector3[] = [];
-    const positions = new Float32Array(total * 3);
-    const colors = new Float32Array(total * 3);
-    const alphas = new Float32Array(total);
-    const sizes = new Float32Array(total);
+  private buildJarvisBlackHole() {
+    // 1. Pitch-black light-swallowing event horizon core
+    this.blackHoleCore = new THREE.Mesh(
+      new THREE.SphereGeometry(3.35, 48, 48),
+      new THREE.MeshBasicMaterial({ color: '#010205' })
+    );
+    this.brainGroup.add(this.blackHoleCore);
 
-    for (let i = 0; i < total; i++) {
-      const hemisphere = i % 2 === 0 ? -1 : 1;
-      const isCerebellum = i > total * 0.87;
-      const p = this.sampleBrainPoint(rng(), rng(), hemisphere, isCerebellum, rng);
-      pts.push(p);
-      positions[i * 3] = p.x;
-      positions[i * 3 + 1] = p.y;
-      positions[i * 3 + 2] = p.z;
-      const c = isCerebellum
-        ? new THREE.Color('#7C8CFF')
-        : rng() > 0.78
-          ? new THREE.Color('#FFE09A')
-          : rng() > 0.42
-            ? new THREE.Color('#3FE3FF')
-            : new THREE.Color('#4B78FF');
-      colors[i * 3] = c.r;
-      colors[i * 3 + 1] = c.g;
-      colors[i * 3 + 2] = c.b;
-      alphas[i] = 0.28 + rng() * 0.24;
-      sizes[i] = 0.72 + rng() * 0.9;
-    }
+    // 2. Swirling relativistic Doppler accretion disk (amber plasma fading into electric cyan)
+    const diskMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uOpacity: { value: 1 },
+        uCharge: { value: 0 },
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec2 vUv;
+        uniform float uTime;
+        uniform float uOpacity;
+        uniform float uCharge;
 
-    const ptGeo = new THREE.BufferGeometry();
-    ptGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    ptGeo.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
-    ptGeo.setAttribute('aAlpha', new THREE.BufferAttribute(alphas, 1));
-    ptGeo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+        float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+        float noise(vec2 p) {
+          vec2 i = floor(p); vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+            mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
+            f.y
+          );
+        }
 
-    const ptMat = new THREE.ShaderMaterial({
-      vertexShader: DOT_VERTEX_SHADER,
-      fragmentShader: DOT_FRAGMENT_SHADER,
+        void main() {
+          vec2 p = (vUv - 0.5) * 2.0;
+          float r = length(p);
+          if (r < 0.29 || r > 1.0) discard;
+          float ang = atan(p.y, p.x);
+
+          // Photon ring razor edge right outside event horizon
+          float photonRing = exp(-pow((r - 0.34) * 28.0, 2.0));
+          // Swirling turbulent plasma bands
+          float swirl = noise(vec2(r * 14.0 - uTime * 0.65, ang * 3.0 + r * 8.0 - uTime * 1.1));
+          float swirl2 = noise(vec2(r * 22.0, ang * 5.0 - uTime * 1.55));
+          float diskMask = smoothstep(0.30, 0.38, r) * (1.0 - smoothstep(0.58, 0.98, r));
+          float bands = (0.45 + 0.55 * swirl) * (0.62 + 0.38 * swirl2);
+
+          // Warm golden-amber near core fading into electric cyan outer rim
+          vec3 coreGold = vec3(1.55, 0.92, 0.36);
+          vec3 midAmber = vec3(0.95, 0.44, 0.16);
+          vec3 outerCyan = vec3(0.18, 0.85, 1.15);
+          vec3 col = mix(coreGold, midAmber, smoothstep(0.32, 0.55, r));
+          col = mix(col, outerCyan, smoothstep(0.58, 0.90, r));
+          col += vec3(1.85, 1.55, 1.1) * photonRing * (0.9 + uCharge * 1.2);
+          col *= 1.0 + uCharge * 1.35;
+
+          float alpha = clamp((diskMask * bands * 0.72 + photonRing * 0.92) * uOpacity, 0.0, 1.0);
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
       transparent: true,
       depthWrite: false,
-      blending: THREE.NormalBlending,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
     });
-    this.brainShellPoints = new THREE.Points(ptGeo, ptMat);
-    this.brainGroup.add(this.brainShellPoints);
+    this.accretionDisk = new THREE.Mesh(new THREE.RingGeometry(3.3, 12.2, 96, 1), diskMat);
+    // Replace UVs to cover full square [-1..1] easily
+    this.accretionDisk.geometry.dispose();
+    const diskPlane = new THREE.PlaneGeometry(24.0, 24.0);
+    this.accretionDisk.geometry = diskPlane as unknown as THREE.RingGeometry;
+    this.accretionDisk.rotation.x = Math.PI * 0.41;
+    this.accretionDisk.rotation.y = 0.22;
+    this.brainGroup.add(this.accretionDisk);
 
-    // Dense high-tech synaptic wireframe edges connecting cortical neighbors & corpus callosum bridges
-    const edgeVerts: number[] = [];
-    const edgeCols: number[] = [];
-    const edgeAlphas: number[] = [];
-    const seen = new Set<string>();
+    // 3. Three Counter-Rotating J.A.R.V.I.S. Concentric HUD Arc Rings
+    const ringConfigs = [
+      { size: 11.4, inner: 0.72, outer: 0.77, segs: 16.0, speed: 0.35, color: new THREE.Color('#28E2FF'), tiltX: 0.18, tiltY: -0.1 },
+      { size: 15.0, inner: 0.78, outer: 0.825, segs: 36.0, speed: -0.22, color: new THREE.Color('#F2B95A'), tiltX: -0.24, tiltY: 0.16 },
+      { size: 19.2, inner: 0.84, outer: 0.865, segs: 60.0, speed: 0.12, color: new THREE.Color('#4B8BFF'), tiltX: 0.08, tiltY: 0.28 },
+    ];
+    this.jarvisRings = [];
+    for (const cfg of ringConfigs) {
+      const rMat = new THREE.ShaderMaterial({
+        uniforms: {
+          uTime: { value: 0 },
+          uOpacity: { value: 1 },
+          uCharge: { value: 0 },
+          uColor: { value: cfg.color },
+          uInner: { value: cfg.inner },
+          uOuter: { value: cfg.outer },
+          uSegs: { value: cfg.segs },
+          uSpeed: { value: cfg.speed },
+        },
+        vertexShader: /* glsl */ `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          varying vec2 vUv;
+          uniform float uTime;
+          uniform float uOpacity;
+          uniform float uCharge;
+          uniform vec3 uColor;
+          uniform float uInner;
+          uniform float uOuter;
+          uniform float uSegs;
+          uniform float uSpeed;
 
-    for (let i = 0; i < total; i++) {
-      const pi = pts[i];
-      const dists: Array<{ j: number; d: number }> = [];
-      for (let j = 0; j < total; j++) {
-        if (i === j) continue;
-        const d = pi.distanceTo(pts[j]);
-        if (d < 4.6) dists.push({ j, d });
-      }
-      dists.sort((a, b) => a.d - b.d);
-      for (let m = 0; m < Math.min(3, dists.length); m++) {
-        const j = dists[m].j;
-        const a = Math.min(i, j);
-        const b = Math.max(i, j);
-        const key = `${a}:${b}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const pj = pts[j];
-        edgeVerts.push(pi.x, pi.y, pi.z, pj.x, pj.y, pj.z);
-        const bridge = pi.x * pj.x < 0;
-        const col = bridge ? new THREE.Color('#F5C469') : rng() > 0.45 ? new THREE.Color('#22D3EE') : new THREE.Color('#4B78FF');
-        edgeCols.push(col.r, col.g, col.b, col.r, col.g, col.b);
-        const op = bridge ? 0.52 : 0.34;
-        edgeAlphas.push(op, op);
-      }
+          void main() {
+            vec2 p = (vUv - 0.5) * 2.0;
+            float r = length(p);
+            float ang = (atan(p.y, p.x) + 3.14159265) / 6.2831853;
+            float band = smoothstep(uInner - 0.006, uInner, r) * (1.0 - smoothstep(uOuter, uOuter + 0.006, r));
+            // Precision segmented arc ticks + sweeping radar arc
+            float ticks = smoothstep(0.35, 0.55, fract((ang + uTime * uSpeed * 0.12) * uSegs));
+            float bigArc = smoothstep(0.18, 0.35, sin((ang * 6.2831853) * 2.0 + uTime * uSpeed * 2.2));
+            float thinLine = smoothstep(uOuter + 0.018, uOuter + 0.022, r) * (1.0 - smoothstep(uOuter + 0.026, uOuter + 0.030, r));
+            float mask = max(band * max(ticks * 0.48, bigArc * 0.85), thinLine * 0.32);
+            if (mask <= 0.01) discard;
+            vec3 hdr = uColor * (1.28 + uCharge * 1.45);
+            gl_FragColor = vec4(hdr, mask * 0.82 * uOpacity);
+          }
+        `,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+      });
+      const rMesh = new THREE.Mesh(new THREE.PlaneGeometry(cfg.size, cfg.size), rMat);
+      rMesh.rotation.x = cfg.tiltX;
+      rMesh.rotation.y = cfg.tiltY;
+      this.jarvisRings.push(rMesh);
+      this.brainGroup.add(rMesh);
     }
-
-    const lineGeo = new THREE.BufferGeometry();
-    lineGeo.setAttribute('position', new THREE.Float32BufferAttribute(edgeVerts, 3));
-    lineGeo.setAttribute('aColor', new THREE.Float32BufferAttribute(edgeCols, 3));
-    lineGeo.setAttribute('aAlpha', new THREE.Float32BufferAttribute(edgeAlphas, 1));
-    const lineMat = new THREE.ShaderMaterial({
-      vertexShader: MESH_VERTEX_SHADER,
-      fragmentShader: MESH_FRAGMENT_SHADER,
-      transparent: true,
-      depthWrite: false,
-      blending: THREE.NormalBlending,
-    });
-    this.brainShellLines = new THREE.LineSegments(lineGeo, lineMat);
-    this.brainGroup.add(this.brainShellLines);
   }
 
   public setSkipIntro(skip: boolean) {
@@ -844,6 +884,7 @@ export class SplatScene {
     this.selectedNodeIndex = null;
     this.camGoalTarget = new THREE.Vector3(0, 0, 0);
     this.camGoalPos = DEFAULT_CAMERA_POS.clone();
+    this.callbacks.onIntroStart?.();
   }
 
   public replayIntro() {
@@ -854,9 +895,17 @@ export class SplatScene {
     this.inspectorOpen = false;
     this.brainGroup.visible = true;
     this.brainGroup.scale.setScalar(1);
+    if (this.accretionDisk) {
+      this.accretionDisk.material.uniforms.uOpacity.value = 1;
+      this.accretionDisk.material.uniforms.uCharge.value = 0;
+    }
+    for (const r of this.jarvisRings) {
+      r.material.uniforms.uOpacity.value = 1;
+      r.material.uniforms.uCharge.value = 0;
+    }
     this.shockwaveRing.material.opacity = 0;
     this.camGoalTarget = new THREE.Vector3(0, 0, 0);
-    this.camGoalPos = new THREE.Vector3(22, 8, 44);
+    this.camGoalPos = new THREE.Vector3(0, 12, 34);
     for (const n of this.nodes) {
       const bp = this.brainPosMap.get(n.key);
       if (bp) n.pos.copy(bp);
@@ -985,9 +1034,7 @@ export class SplatScene {
         chromatic: chromMap.get(it.key)!,
       });
       const brng = mulberry32(hashString(`br:${it.key}`));
-      const hemisphere = idx % 2 === 0 ? -1 : 1;
-      const isCerebellum = idx > n * 0.87;
-      this.brainPosMap.set(it.key, this.sampleBrainPoint(brng(), brng(), hemisphere, isCerebellum, brng));
+      this.brainPosMap.set(it.key, this.sampleOrbitPoint(idx, n, brng));
     });
     return result;
   }
@@ -1184,6 +1231,7 @@ export class SplatScene {
     } else {
       this.focusedNodeIndex = null;
     }
+    this.recomputeKNearest();
     this.emitFocusInfo();
   }
 
@@ -1659,11 +1707,35 @@ export class SplatScene {
     }
     this.layoutLerpT = 0;
     this.rebuildProximityMesh();
+    this.recomputeKNearest();
+    this.emitFocusInfo();
   }
 
-  public setFocusRadius(radius: number) {
-    this.focusRadius = Math.max(6, Math.min(26, radius));
+  public setKNeighbors(k: number) {
+    this.kNeighbors = Math.max(1, Math.min(14, Math.round(k)));
+    this.recomputeKNearest();
     this.emitFocusInfo();
+  }
+
+  private recomputeKNearest() {
+    this.kNeighborSet.clear();
+    if (this.focusedNodeIndex === null || !this.nodes[this.focusedNodeIndex]) {
+      this.focusSphereRadius = 8;
+      return;
+    }
+    const anchor = this.nodes[this.focusedNodeIndex];
+    const dists: Array<{ idx: number; d: number }> = [];
+    for (let i = 0; i < this.nodes.length; i++) {
+      if (i === this.focusedNodeIndex) continue;
+      dists.push({ idx: i, d: this.nodes[i].targetPos.distanceTo(anchor.targetPos) });
+    }
+    dists.sort((a, b) => a.d - b.d);
+    const chosen = dists.slice(0, this.kNeighbors);
+    for (const item of chosen) {
+      this.kNeighborSet.add(item.idx);
+    }
+    const farthest = chosen.length > 0 ? chosen[chosen.length - 1].d : 7;
+    this.focusSphereRadius = Math.max(6.5, farthest + 1.4);
   }
 
   public setSearchMatches(keys: Set<string> | null) {
@@ -1687,11 +1759,12 @@ export class SplatScene {
     const idx = this.nodes.findIndex((n) => n.key === key);
     if (idx < 0) return;
     this.focusedNodeIndex = idx;
+    this.recomputeKNearest();
     const p = this.nodes[idx].targetPos;
     if (openOffset) {
       const dir = this.camera.position.clone().sub(this.controls.target).normalize();
       if (dir.lengthSq() < 0.01) dir.set(0, 0.12, 1).normalize();
-      const dist = Math.max(18, this.focusRadius * 2.15);
+      const dist = Math.max(18, this.focusSphereRadius * 2.15);
       // Offset camera target slightly right when inspector is open so the hero sits cleanly centered in open canvas
       const rightOffset = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion).multiplyScalar(this.inspectorOpen ? 3.2 : 0);
       this.camGoalTarget = p.clone().add(rightOffset);
@@ -1703,6 +1776,7 @@ export class SplatScene {
   public resetView() {
     this.focusedNodeIndex = null;
     this.selectedNodeIndex = null;
+    this.kNeighborSet.clear();
     this.camGoalTarget = new THREE.Vector3(0, 0, 0);
     this.camGoalPos = DEFAULT_CAMERA_POS.clone();
     this.emitFocusInfo();
@@ -1714,11 +1788,7 @@ export class SplatScene {
       return;
     }
     const anchor = this.nodes[this.focusedNodeIndex];
-    let nearbyCount = 0;
-    for (const n of this.nodes) {
-      if (n.targetPos.distanceTo(anchor.targetPos) <= this.focusRadius) nearbyCount++;
-    }
-    this.callbacks.onFocusChange({ kind: anchor.kind, id: anchor.id, nearbyCount });
+    this.callbacks.onFocusChange({ kind: anchor.kind, id: anchor.id, nearbyCount: this.kNeighborSet.size + 1 });
   }
 
   private bindEvents() {
@@ -1737,6 +1807,16 @@ export class SplatScene {
     this.pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     this.pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
 
+    // Hide hover tooltip during intro, show pointer over clickable black hole core
+    if (this.introState === 'brain') {
+      if (this.blackHoleCore) {
+        this.raycaster.setFromCamera(this.pointer, this.camera);
+        const bhHits = this.raycaster.intersectObject(this.blackHoleCore, false);
+        this.renderer.domElement.style.cursor = bhHits.length > 0 ? 'pointer' : 'grab';
+      }
+      this.callbacks.onHover(null);
+      return;
+    }
     const hitIdx = this.pickNode();
     this.hoveredNodeIndex = hitIdx;
     this.renderer.domElement.style.cursor = hitIdx !== null ? 'pointer' : 'grab';
@@ -1768,9 +1848,18 @@ export class SplatScene {
   };
 
   private onPointerUp = (e: PointerEvent) => {
-    if (this.introState !== 'done') return;
     const moveDist = Math.hypot(e.clientX - this.pointerDownPos.x, e.clientY - this.pointerDownPos.y);
     if (moveDist > 6) return; // Ignore orbit drags
+
+    if (this.introState === 'brain' && this.blackHoleCore) {
+      this.raycaster.setFromCamera(this.pointer, this.camera);
+      const bhHits = this.raycaster.intersectObject(this.blackHoleCore, false);
+      if (bhHits.length > 0) {
+        this.explodeIntro();
+      }
+      return;
+    }
+    if (this.introState !== 'done') return;
 
     const hitIdx = this.pickNode();
     if (hitIdx === null) return;
@@ -1792,6 +1881,16 @@ export class SplatScene {
   };
 
   private onDoubleClick = () => {
+    // Hide hover tooltip during intro, show pointer over clickable black hole core
+    if (this.introState === 'brain') {
+      if (this.blackHoleCore) {
+        this.raycaster.setFromCamera(this.pointer, this.camera);
+        const bhHits = this.raycaster.intersectObject(this.blackHoleCore, false);
+        this.renderer.domElement.style.cursor = bhHits.length > 0 ? 'pointer' : 'grab';
+      }
+      this.callbacks.onHover(null);
+      return;
+    }
     const hitIdx = this.pickNode();
     if (hitIdx === null) {
       this.resetView();
@@ -1855,90 +1954,85 @@ export class SplatScene {
     const dt = Math.min(this.clock.getDelta(), 0.05);
     this.elapsed += dt;
 
-    // Smooth layout transition (when not in brain intro / supernova explosion)
+    // J.A.R.V.I.S. pulsing event-horizon black hole intro -> Big-Bang galaxy explosion
     if (this.introState === 'brain') {
       this.brainGroup.visible = true;
-      this.brainScale = 1.0 + Math.sin(this.elapsed * 1.6) * 0.014;
-      this.brainGroup.scale.setScalar(this.brainScale);
+      const pulseScale = 1.0 + Math.sin(this.elapsed * 2.1) * 0.025;
+      this.brainGroup.scale.setScalar(pulseScale);
+      if (this.accretionDisk) {
+        this.accretionDisk.material.uniforms.uTime.value = this.elapsed;
+        this.accretionDisk.material.uniforms.uOpacity.value = 1.0;
+        this.accretionDisk.material.uniforms.uCharge.value = 0.08 + 0.08 * Math.sin(this.elapsed * 2.6);
+      }
+      for (const r of this.jarvisRings) {
+        r.material.uniforms.uTime.value = this.elapsed;
+        r.material.uniforms.uOpacity.value = 1.0;
+        r.material.uniforms.uCharge.value = 0.05 + 0.06 * Math.sin(this.elapsed * 2.0);
+        r.rotation.z += dt * (r.material.uniforms.uSpeed.value as number) * 0.5;
+      }
       for (const n of this.nodes) {
         const bp = this.brainPosMap.get(n.key);
-        if (bp) {
-          n.pos.lerp(bp, 1 - Math.exp(-dt * 4));
-        }
+        if (bp) n.pos.lerp(bp, 1 - Math.exp(-dt * 4));
       }
-      if (this.brainShellPoints) {
-        const aAttr = this.brainShellPoints.geometry.getAttribute('aAlpha') as THREE.BufferAttribute;
-        const arr = aAttr.array as Float32Array;
-        for (let i = 0; i < arr.length; i++) {
-          arr[i] = 0.24 + 0.34 * Math.pow(0.5 + 0.5 * Math.sin(this.elapsed * 2.4 + i * 0.37), 2);
-        }
-        aAttr.needsUpdate = true;
-      }
-      if (this.brainShellLines) {
-        const aAttr = this.brainShellLines.geometry.getAttribute('aAlpha') as THREE.BufferAttribute;
-        const arr = aAttr.array as Float32Array;
-        for (let i = 0; i < arr.length; i += 2) {
-          const pulse = 0.14 + 0.38 * Math.pow(0.5 + 0.5 * Math.sin(this.elapsed * 2.9 + i * 0.19), 6);
-          arr[i] = pulse;
-          arr[i + 1] = pulse;
-        }
-        aAttr.needsUpdate = true;
-      }
-      this.bloomPass.strength = 0.30 + Math.sin(this.elapsed * 1.8) * 0.04;
+      this.bloomPass.strength = 0.42 + Math.sin(this.elapsed * 2.1) * 0.06;
     } else if (this.introState === 'exploding') {
-      this.explodeTime += this.reducedMotion ? dt * 3.2 : dt;
+      this.explodeTime += this.reducedMotion ? dt * 3.0 : dt;
       const t = this.explodeTime;
 
-      // Phase 1 (0 -> 0.28s): Synaptic charge contraction
-      if (t < 0.28) {
-        const charge = t / 0.28;
-        const contract = 1.0 - charge * 0.16;
+      // Phase 1 (0 -> 0.34s): Gravitational collapse & photon ring ignition
+      if (t < 0.34) {
+        const charge = t / 0.34;
+        const contract = 1.0 - charge * 0.42;
         this.brainGroup.scale.setScalar(contract);
+        if (this.accretionDisk) {
+          this.accretionDisk.material.uniforms.uTime.value = this.elapsed * 3.0;
+          this.accretionDisk.material.uniforms.uCharge.value = charge * 1.4;
+        }
+        for (const r of this.jarvisRings) {
+          r.material.uniforms.uCharge.value = charge * 1.3;
+          r.rotation.z += dt * (r.material.uniforms.uSpeed.value as number) * 4.5;
+        }
         for (const n of this.nodes) {
           const bp = this.brainPosMap.get(n.key);
-          if (bp) n.pos.copy(bp).multiplyScalar(contract);
+          if (bp) n.pos.copy(bp).multiplyScalar(0.88 + (1 - charge) * 0.12);
         }
-        this.bloomPass.strength = 0.58 + charge * 0.55;
+        this.bloomPass.strength = 0.44 + charge * 0.72;
       } else {
-        // Phase 2 & 3 (0.28 -> 2.35s): Supernova burst -> ease-out-expo settle into Oort cloud!
-        const bt = Math.min(1, (t - 0.28) / 2.05);
+        // Phase 2 & 3 (0.34 -> 2.45s): Singularity Big-Bang -> ease-out-expo settle into galaxy!
+        const bt = Math.min(1, (t - 0.34) / 2.1);
         const settleEase = bt === 1 ? 1 : 1 - Math.pow(2, -7.2 * bt);
         const burstArc = Math.sin(Math.min(1, bt * 2.2) * Math.PI) * (1 - bt);
 
-        // Expand supernova shockwave ring
+        // Expanding shockwave ring
         this.shockwaveRing.quaternion.copy(this.camera.quaternion);
-        this.shockwaveRing.scale.setScalar(2 + bt * 68);
-        this.shockwaveRing.material.opacity = Math.max(0, (1 - bt * 1.45) * 0.85);
+        this.shockwaveRing.scale.setScalar(2 + bt * 76);
+        this.shockwaveRing.material.opacity = Math.max(0, (1 - bt * 1.42) * 0.9);
 
-        // Blast & dissolve brain cortical wireframe shell
-        this.brainGroup.scale.setScalar(0.84 + bt * 3.8);
-        if (this.brainShellPoints) {
-          const aAttr = this.brainShellPoints.geometry.getAttribute('aAlpha') as THREE.BufferAttribute;
-          const arr = aAttr.array as Float32Array;
-          const fade = Math.max(0, 1 - bt * 2.2);
-          for (let i = 0; i < arr.length; i++) arr[i] = fade * 0.9;
-          aAttr.needsUpdate = true;
+        // Dissolve black hole core & rings as the galaxy is born
+        const bhFade = Math.max(0, 1 - bt * 2.6);
+        this.brainGroup.scale.setScalar(0.58 + bt * 3.6);
+        if (this.accretionDisk) {
+          this.accretionDisk.material.uniforms.uOpacity.value = bhFade;
         }
-        if (this.brainShellLines) {
-          const aAttr = this.brainShellLines.geometry.getAttribute('aAlpha') as THREE.BufferAttribute;
-          const arr = aAttr.array as Float32Array;
-          const fade = Math.max(0, 1 - bt * 2.6);
-          for (let i = 0; i < arr.length; i++) arr[i] = fade * 0.5;
-          aAttr.needsUpdate = true;
+        for (const r of this.jarvisRings) {
+          r.material.uniforms.uOpacity.value = bhFade;
+          r.rotation.z += dt * (r.material.uniforms.uSpeed.value as number) * 3.0;
         }
+        if (this.blackHoleCore) this.blackHoleCore.visible = bhFade > 0.05;
 
         for (const n of this.nodes) {
           const bp = this.brainPosMap.get(n.key) || n.targetPos;
           const dir = bp.clone().normalize();
           if (dir.lengthSq() < 0.01) dir.set(1, 0, 0);
-          n.pos.lerpVectors(bp, n.targetPos, settleEase).addScaledVector(dir, burstArc * 26.0);
+          n.pos.lerpVectors(bp, n.targetPos, settleEase).addScaledVector(dir, burstArc * 28.0);
         }
 
-        this.bloomPass.strength = 0.42 + Math.max(0, (1 - bt * 1.7) * 0.65);
+        this.bloomPass.strength = 0.42 + Math.max(0, (1 - bt * 1.65) * 0.72);
 
         if (bt >= 1) {
           this.introState = 'done';
           this.brainGroup.visible = false;
+          if (this.blackHoleCore) this.blackHoleCore.visible = true;
           this.shockwaveRing.material.opacity = 0;
           this.bloomPass.strength = 0.42;
           this.callbacks.onIntroComplete?.();
@@ -1979,25 +2073,42 @@ export class SplatScene {
         ? this.selectedNodeIndex
         : this.focusedNodeIndex;
     const heroNode = heroIndex !== null ? this.nodes[heroIndex] : null;
-    const rInner = this.focusRadius;
-    const rOuter = this.focusRadius * 1.48;
+    const rInner = this.focusSphereRadius;
+    const rOuter = this.focusSphereRadius * 1.35;
 
     // Camera orthonormal basis for bringing covers forward & fanning overlapping neighbors apart
     this.camRight.set(1, 0, 0).applyQuaternion(this.camera.quaternion).normalize();
     this.camUp.set(0, 1, 0).applyQuaternion(this.camera.quaternion).normalize();
     this.camForward.set(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
 
-    // Update razor-thin focus ring billboard
-    if (anchorNode) {
-      this.focusRing.position.copy(anchorNode.pos);
-      this.focusRing.quaternion.copy(this.camera.quaternion);
-      this.focusRing.scale.setScalar(rInner * 0.96);
-      this.focusRing.material.opacity = 0.16 + Math.sin(this.elapsed * 1.8) * 0.03;
+    // Update subtle translucent 3D geodesic sphere & direct K-nearest brass filaments
+    if (anchorNode && this.introState === 'done') {
+      this.focusSphere.position.copy(anchorNode.pos);
+      this.focusSphere.rotation.y += dt * 0.04;
+      this.focusSphere.scale.setScalar(this.focusSphereRadius);
+      this.focusSphere.material.opacity = 0.075 + Math.sin(this.elapsed * 1.4) * 0.015;
+
+      const kArr = this.kNeighborLinePosAttr.array as Float32Array;
+      let seg = 0;
+      for (const nIdx of this.kNeighborSet) {
+        const nb = this.nodes[nIdx];
+        if (!nb) continue;
+        kArr[seg * 6] = anchorNode.pos.x;
+        kArr[seg * 6 + 1] = anchorNode.pos.y;
+        kArr[seg * 6 + 2] = anchorNode.pos.z;
+        kArr[seg * 6 + 3] = nb.pos.x;
+        kArr[seg * 6 + 4] = nb.pos.y;
+        kArr[seg * 6 + 5] = nb.pos.z;
+        seg++;
+      }
+      this.kNeighborLines.geometry.setDrawRange(0, seg * 2);
+      this.kNeighborLinePosAttr.needsUpdate = true;
     } else {
-      this.focusRing.material.opacity *= 0.9;
+      this.focusSphere.material.opacity *= 0.88;
+      this.kNeighborLines.geometry.setDrawRange(0, 0);
     }
 
-    // 1. Compute target cover visibility & dimming factors
+    // 1. Compute target cover visibility & dimming factors (strict K-nearest neighbors!)
     const revealedIndices: number[] = [];
     for (let i = 0; i < this.nodes.length; i++) {
       const node = this.nodes[i];
@@ -2010,13 +2121,11 @@ export class SplatScene {
       if (isHero) {
         reveal = 1;
       } else if (node.dissolveTimer > 0) {
-        // Post-fetch dissolve choreography: briefly flash cover (1.9 -> 1.15), then dissolve into stardust!
         node.dissolveTimer = Math.max(0, node.dissolveTimer - dt);
         reveal = node.dissolveTimer > 1.15 ? 1.0 : node.dissolveTimer / 1.15;
-      } else if (anchorNode) {
-        const d = node.pos.distanceTo(anchorNode.pos);
-        reveal = 1 - smoothstep(rInner * 0.85, rOuter, d);
-      } else if (this.matchedKeys && this.matchedKeys.has(node.key) && this.matchedKeys.size <= 5) {
+      } else if (anchorNode && this.kNeighborSet.has(i)) {
+        reveal = 1;
+      } else if (!anchorNode && this.matchedKeys && this.matchedKeys.has(node.key) && this.matchedKeys.size <= 5) {
         reveal = 0.92;
       }
 
@@ -2374,14 +2483,22 @@ export class SplatScene {
     }
     this.nebulaDome.geometry.dispose();
     this.nebulaDome.material.dispose();
-    if (this.brainShellPoints) {
-      this.brainShellPoints.geometry.dispose();
-      this.brainShellPoints.material.dispose();
+    if (this.blackHoleCore) {
+      this.blackHoleCore.geometry.dispose();
+      this.blackHoleCore.material.dispose();
     }
-    if (this.brainShellLines) {
-      this.brainShellLines.geometry.dispose();
-      this.brainShellLines.material.dispose();
+    if (this.accretionDisk) {
+      this.accretionDisk.geometry.dispose();
+      this.accretionDisk.material.dispose();
     }
+    for (const r of this.jarvisRings) {
+      r.geometry.dispose();
+      r.material.dispose();
+    }
+    this.focusSphere.geometry.dispose();
+    this.focusSphere.material.dispose();
+    this.kNeighborLines.geometry.dispose();
+    this.kNeighborLines.material.dispose();
     this.shockwaveRing.geometry.dispose();
     this.shockwaveRing.material.dispose();
     this.composer.dispose();

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookPlus, Brain, Check, FileJson, ImageDown, Layers, Loader2, RotateCcw, Search, Sparkles, X } from 'lucide-react';
+import { BookPlus, Check, FileJson, ImageDown, Layers, Loader2, Orbit, RotateCcw, Search, Sparkles, X } from 'lucide-react';
 import type { Book, BulkStack, HoverTarget, LayoutMode, LibraryPayload, SelectedEntity } from './types';
 import { fetchLibrary, streamMissingCovers, updateBook } from './lib/api';
 import { SplatScene } from './scene/SplatScene';
@@ -16,7 +16,7 @@ export default function App() {
   const [library, setLibrary] = useState<LibraryPayload | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('clustered');
-  const [focusRadius, setFocusRadius] = useState(11.5);
+  const [kNeighbors, setKNeighbors] = useState(6);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
 
@@ -72,6 +72,9 @@ export default function App() {
       onHover: (target) => setHoverTarget(target),
       onFocusChange: (info) => setFocusInfo(info),
       onSelect: (entity) => setSelected(entity),
+      onIntroStart: () => {
+        setIntroExploding(true);
+      },
       onIntroComplete: () => {
         setIntroActive(false);
         setIntroExploding(false);
@@ -106,8 +109,8 @@ export default function App() {
   }, [layoutMode]);
 
   useEffect(() => {
-    sceneRef.current?.setFocusRadius(focusRadius);
-  }, [focusRadius]);
+    sceneRef.current?.setKNeighbors(kNeighbors);
+  }, [kNeighbors]);
 
   useEffect(() => {
     sceneRef.current?.setSelectedEntity(selected);
@@ -317,12 +320,12 @@ export default function App() {
     <main className="app-shell">
       <div ref={containerRef} className="splat-canvas" aria-label="Interactive 3D book cover Gaussian splat cloud" />
 
-      {/* High-Tech Neural Brain Intro Overlay */}
+      {/* J.A.R.V.I.S. Singularity Black Hole Intro Overlay */}
       {introActive && (
         <section className={`brain-intro-overlay ${introExploding ? 'is-exploding' : ''}`} aria-label="Welcome intro">
           <div className="brain-intro-kicker">
             <Sparkles size={12} />
-            NEURAL READING ARCHIVE · {library.stats.readCount} MEMORIES
+            EVENT HORIZON · {library.stats.readCount} MEMORIES
             {library.stats.stackMax > 0 ? ` · ~${library.stats.stackMin}–${library.stats.stackMax} STACK` : ''}
           </div>
           <h1 className="brain-intro-title">{library.shelf?.name || 'SplatShelf'}</h1>
@@ -336,8 +339,8 @@ export default function App() {
                 sceneRef.current?.explodeIntro();
               }}
             >
-              <Brain size={16} />
-              {introExploding ? 'Expanding nebula…' : 'Enter the Nebula'}
+              <Orbit size={16} />
+              {introExploding ? 'Igniting galaxy…' : 'Ignite Galaxy'}
             </button>
             <button
               type="button"
@@ -493,17 +496,17 @@ export default function App() {
             ))}
           </div>
 
-          <label className="radius-control" title="Covers reveal radius">
-            <span>R</span>
+          <label className="radius-control" title="K-nearest neighbors to reveal around focused book">
+            <span>K</span>
             <input
               type="range"
-              min={7}
-              max={24}
-              step={0.5}
-              value={focusRadius}
-              onChange={(e) => setFocusRadius(Number(e.target.value))}
+              min={1}
+              max={12}
+              step={1}
+              value={kNeighbors}
+              onChange={(e) => setKNeighbors(Number(e.target.value))}
             />
-            <span>{focusRadius.toFixed(0)}</span>
+            <span>{kNeighbors}</span>
           </label>
         </div>
 
@@ -546,10 +549,10 @@ export default function App() {
               setIntroActive(true);
               sceneRef.current?.replayIntro();
             }}
-            title="Replay neural brain intro"
-            aria-label="Replay neural brain intro"
+            title="Replay black hole singularity intro"
+            aria-label="Replay black hole singularity intro"
           >
-            <Brain size={14} />
+            <Orbit size={14} />
           </button>
           <button
             type="button"
