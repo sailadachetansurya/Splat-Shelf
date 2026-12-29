@@ -310,9 +310,10 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
     float wEdge = hw * 2.0;
     float hEdge = hh * 2.0;
     float perimLen = 2.0 * (wEdge + hEdge);
-    // 2 tight counter-phased solar-flare ribbons so every crest & trough reads as a continuous luminous loop
+    // Tight, energetic helical swarm hugging all 4 cover edges (high frequency, compact radius!)
     float strandPhase = step(0.5, fract(aSwirl.z * 3.71)) * 3.14159265;
-    float sNorm = fract(delay + uTime * 0.062);
+    float coilTurns = 18.0;
+    float sNorm = fract(delay + uTime * 0.095);
     float s = sNorm * perimLen;
     vec2 rectXY;
     vec2 outwardN;
@@ -330,13 +331,12 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
       outwardN = vec2(-1.0, 0.0);
     }
 
-    // Smooth solar-flare helical coil: arches outward past the frame (+0.44), dips briefly just inside edge (-0.15), loops behind/front in Z!
-    float coilTurns = 7.0;
-    float coilAngle = sNorm * 6.2831853 * coilTurns + strandPhase - uTime * 1.9;
+    float coilAngle = sNorm * 6.2831853 * coilTurns + strandPhase - uTime * 3.4;
     float outWave = cos(coilAngle);
-    // Asymmetric amplitude: big dramatic outward solar flare crest, shallow inward kiss along border (never hits title text!)
-    float outOff = (outWave >= 0.0 ? outWave * 0.48 : outWave * 0.14) * r2.w;
-    float zOff = sin(coilAngle) * 0.42 * r2.w;
+    float swarmJitter = (fract(aSwirl.z * 13.7) - 0.5) * 0.075 * r2.w;
+    // Compact hugging amplitude: crisp swarm right around the frame, zero loose Christmas-light loops!
+    float outOff = ((outWave >= 0.0 ? outWave * 0.17 : outWave * 0.06) + swarmJitter) * r2.w;
+    float zOff = sin(coilAngle) * 0.18 * r2.w;
     vec3 auraPos = r0.xyz + r1.xyz * (rectXY.x * r2.w + outwardN.x * outOff) + r2.xyz * (rectXY.y * r2.w + outwardN.y * outOff) + r3.xyz * zOff;
 
     // Stage 1 (0 -> 0.72): Cloud orbits inward along curl arc to assemble exact cover face
@@ -999,8 +999,8 @@ export class SplatScene {
     const wEdge = hw * 2.0;
     const hEdge = hh * 2.0;
     const perimLen = 2.0 * (wEdge + hEdge);
-    const samples = 420;
-    const coilTurns = 7.0;
+    const samples = 720;
+    const coilTurns = 18.0;
 
     for (let strand = 0; strand < 2; strand++) {
       const phase = strand * Math.PI;
@@ -1039,8 +1039,8 @@ export class SplatScene {
         const coilAngle = sNorm * Math.PI * 2 * coilTurns + phase;
         const outWave = Math.cos(coilAngle);
         const zWave = Math.sin(coilAngle);
-        const outOff = outWave >= 0 ? outWave * 0.48 : outWave * 0.14;
-        const zOff = zWave * 0.42;
+        const outOff = outWave >= 0 ? outWave * 0.17 : outWave * 0.06;
+        const zOff = zWave * 0.18;
         positions[i * 3] = rx + nx * outOff;
         positions[i * 3 + 1] = ry + ny * outOff;
         positions[i * 3 + 2] = zOff;
@@ -1082,15 +1082,13 @@ export class SplatScene {
           varying float vZ;
           void main() {
             if (uOpacity <= 0.01) discard;
-            // Flowing plasma pulses racing continuously around the helical coil
-            float flow = 0.5 + 0.5 * sin((vT * 6.0 - uTime * 0.55 + uStrand * 0.5) * 6.2831853);
-            float comet = pow(0.5 + 0.5 * sin((vT * 2.0 - uTime * 0.24 + uStrand * 0.5) * 6.2831853), 6.0);
-            vec3 col = mix(uColorA, uColorB, flow * 0.65 + uStrand * 0.35);
-            // Push comet crests into HDR so they bloom softly like solar plasma!
-            col *= 1.15 + comet * 1.1;
-            // Subtle back-loop dim so it feels genuinely wrapped behind/in-front of the cover edges
-            float depthVis = mix(0.28, 1.0, smoothstep(-0.35, 0.25, vZ));
-            float alpha = uOpacity * depthVis * (0.45 + flow * 0.35 + comet * 0.45);
+            // Subtle wispy plasma wake fading cleanly in gaps so it feels like swarming energy, not rigid wire
+            float flow = 0.5 + 0.5 * sin((vT * 12.0 - uTime * 0.85 + uStrand * 0.5) * 6.2831853);
+            float comet = pow(0.5 + 0.5 * sin((vT * 3.0 - uTime * 0.36 + uStrand * 0.5) * 6.2831853), 5.0);
+            vec3 col = mix(uColorA, uColorB, flow * 0.6 + uStrand * 0.4);
+            col *= 1.15 + comet * 1.0;
+            float depthVis = mix(0.18, 1.0, smoothstep(-0.16, 0.12, vZ));
+            float alpha = uOpacity * depthVis * (0.14 + flow * 0.24 + comet * 0.48);
             gl_FragColor = vec4(col, alpha);
           }
         `,
