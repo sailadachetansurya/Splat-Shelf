@@ -106,7 +106,7 @@ export function IgnitionDebugPanel({
           </span>
         </div>
         <div className="debug-stats mono">
-          <span>{(particleCount / 1000).toFixed(0)}k pts</span>
+          <span>{(particleCount / 1000).toFixed(1)}k sim</span>
           <span>{tier.split(' ')[0]}</span>
           <span className={fps >= 50 ? 'fps-good' : fps >= 30 ? 'fps-warn' : 'fps-bad'}>{fps} FPS</span>
           <button

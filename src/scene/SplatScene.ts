@@ -1187,11 +1187,30 @@ export class SplatScene {
       this.scrubActive = true;
     }
     this.scrubTime = clamped;
-    this.introState = clamped >= IGNITION_DURATION ? 'done' : 'exploding';
     this.explodeTime = clamped;
-    this.brainGroup.visible = clamped < 0.55;
     this.focusedNodeIndex = null;
     this.selectedNodeIndex = null;
+    if (clamped >= IGNITION_DURATION) {
+      this.introState = 'done';
+      this.brainGroup.visible = false;
+      this.ignitionSystem.group.visible = false;
+      this.ignitionPass.uniforms.uLensStrength.value = 0;
+      this.ignitionPass.uniforms.uRefractStrength.value = 0;
+      this.ignitionPass.uniforms.uChromaAmount.value = 0;
+      this.ignitionPass.uniforms.uFlashAmount.value = 0;
+      this.ignitionPass.uniforms.uDimAmount.value = 0;
+      this.coreLight.intensity = 10;
+      this.bloomPass.strength = 0.27;
+      this.camera.fov = this.baseFov;
+      this.camera.updateProjectionMatrix();
+      for (const n of this.nodes) {
+        n.pos.copy(n.layouts[this.layoutMode]);
+        n.targetPos.copy(n.layouts[this.layoutMode]);
+      }
+    } else {
+      this.introState = 'exploding';
+      this.brainGroup.visible = clamped < 0.55;
+    }
     this.callbacks.onIgnitionTick?.(clamped, getIgnitionPhase(clamped).label);
   }
 

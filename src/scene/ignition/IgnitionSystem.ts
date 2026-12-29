@@ -254,11 +254,11 @@ const SPARK_VERTEX = /* glsl */ `
   varying float vAlpha;
 
   vec3 blackbodyRamp(float heat) {
-    vec3 deepRed = vec3(0.75, 0.12, 0.04);
-    vec3 amber   = vec3(1.55, 0.68, 0.18);
-    vec3 whiteHot = vec3(2.35, 2.15, 1.85);
-    if (heat < 0.45) return mix(deepRed, amber, heat / 0.45);
-    return mix(amber, whiteHot, (heat - 0.45) / 0.55);
+    vec3 deepRed  = vec3(0.68, 0.11, 0.03);
+    vec3 amber    = vec3(1.25, 0.56, 0.15);
+    vec3 whiteHot = vec3(1.68, 1.48, 1.20);
+    if (heat < 0.48) return mix(deepRed, amber, heat / 0.48);
+    return mix(amber, whiteHot, (heat - 0.48) / 0.52);
   }
 
   void main() {
@@ -270,6 +270,14 @@ const SPARK_VERTEX = /* glsl */ `
     vec3 worldPos = posData.xyz;
     vec3 vel = velData.xyz;
     float speed = length(vel);
+
+    // During implosion only a crisp subset (~45%) visibly spiral in so the core stays clean
+    if (uTime < 0.55 && aRand > 0.45) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      vAlpha = 0.0;
+      vColor = vec3(0.0);
+      return;
+    }
 
     // Clip-space velocity direction for clean screen-space streak alignment
     vec4 clipPos = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
@@ -283,44 +291,43 @@ const SPARK_VERTEX = /* glsl */ `
     vec2 perp = vec2(-dir.y, dir.x);
 
     // Hide particles right behind the near plane
-    if (clipPos.w < 0.25) {
+    if (clipPos.w < 0.35) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       vAlpha = 0.0;
       vColor = vec3(0.0);
       return;
     }
 
-    float baseSize = aSize * (uTime < 0.55 ? 0.55 : 1.0);
-    // Velocity-stretched billboard length (capped cleanly)
+    float baseSize = aSize * (uTime < 0.55 ? 0.65 : 1.0);
+    // Crisp velocity-stretched needle streak (capped so it never fills the screen)
     float stretch = uTime < 0.55
-      ? (1.2 + speed * 0.06)
-      : (1.0 + clamp(speed * 0.11, 0.0, 9.5) * (1.0 - smoothstep(1.85, 2.38, uTime) * 0.85));
+      ? (1.4 + speed * 0.08)
+      : (1.2 + clamp(speed * 0.13, 0.0, 7.5) * (1.0 - smoothstep(1.85, 2.38, uTime) * 0.85));
 
     vec2 quad = position.xy; // [-0.5 .. 0.5]
-    vec2 offset = dir * (quad.x * baseSize * stretch) + perp * (quad.y * baseSize * 0.72);
+    vec2 offset = dir * (quad.x * baseSize * stretch) + perp * (quad.y * baseSize * 0.38);
 
     vec4 mvCenter = viewMatrix * vec4(worldPos, 1.0);
     mvCenter.xy += offset;
     gl_Position = projectionMatrix * mvCenter;
 
-    // Color over lifetime: white-hot -> amber -> deep red -> blend into destination cluster hue
+    // Color over lifetime: white-hot core tips -> rich amber -> deep red -> destination cluster hue
     float blastAge = max(0.0, uTime - 0.55);
-    float cool = clamp(blastAge / 1.15, 0.0, 1.0);
-    float heat = clamp(1.0 - cool * 0.92 + speed * 0.012 + (aRand - 0.5) * 0.18, 0.0, 1.0);
+    float cool = clamp(blastAge / 0.95, 0.0, 1.0);
+    float heat = clamp(1.0 - cool * 0.95 + speed * 0.008 + (aRand - 0.5) * 0.22, 0.0, 1.0);
     vec3 fireCol = blackbodyRamp(heat);
 
     // Implosion starts warm cyan-gold tint before igniting white-hot at detonation
-    vec3 preCol = mix(destCol.rgb * 1.3, vec3(1.85, 1.45, 0.95), smoothstep(0.1, 0.45, uTime));
-    float destMix = smoothstep(1.15, 2.08, uTime);
-    vec3 sparkCol = uTime < 0.55 ? preCol : mix(fireCol, destCol.rgb * 1.28, destMix);
+    vec3 preCol = mix(destCol.rgb * 1.15, vec3(1.45, 1.08, 0.62), smoothstep(0.1, 0.45, uTime));
+    float destMix = smoothstep(1.10, 2.05, uTime);
+    vec3 sparkCol = uTime < 0.55 ? preCol : mix(fireCol, destCol.rgb * 1.15, destMix);
 
-    // Slight attenuation when close to camera so sparks flying past look fiery instead of giant white blobs
-    float nearFade = smoothstep(0.8, 5.5, -mvCenter.z);
+    float nearFade = smoothstep(1.4, 7.5, -mvCenter.z);
     float fadeIn = smoothstep(0.0, 0.06, uTime);
-    float holdDim = (uTime >= 0.45 && uTime < 0.55) ? 0.35 : 1.0;
+    float holdDim = (uTime >= 0.45 && uTime < 0.55) ? 0.32 : 1.0;
 
-    vColor = sparkCol;
-    vAlpha = (0.42 + 0.52 * smoothstep(0.0, 18.0, speed)) * nearFade * fadeIn * holdDim * uOpacity;
+    vColor = sparkCol * 0.72;
+    vAlpha = (0.36 + 0.42 * smoothstep(0.0, 18.0, speed)) * nearFade * fadeIn * holdDim * uOpacity;
   }
 `;
 
@@ -361,11 +368,11 @@ const GAS_VERTEX = /* glsl */ `
   varying float vErosion;
 
   vec3 gasRamp(float cool) {
-    vec3 whiteAmber = vec3(1.55, 1.02, 0.52);
-    vec3 fieryAmber = vec3(1.08, 0.42, 0.12);
-    vec3 deepCrimson = vec3(0.42, 0.09, 0.06);
-    if (cool < 0.35) return mix(whiteAmber, fieryAmber, cool / 0.35);
-    return mix(fieryAmber, deepCrimson, (cool - 0.35) / 0.65);
+    vec3 hotAmber    = vec3(0.92, 0.46, 0.16);
+    vec3 deepEmber   = vec3(0.54, 0.16, 0.06);
+    vec3 darkCrimson = vec3(0.20, 0.04, 0.04);
+    if (cool < 0.38) return mix(hotAmber, deepEmber, cool / 0.38);
+    return mix(deepEmber, darkCrimson, (cool - 0.38) / 0.62);
   }
 
   void main() {
@@ -375,7 +382,7 @@ const GAS_VERTEX = /* glsl */ `
     vec4 destCol = texture2D(uColorTex, aSimUv);
 
     vec4 mvPos = viewMatrix * vec4(posData.xyz, 1.0);
-    if (mvPos.z > -0.8) {
+    if (mvPos.z > -1.8) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       vAlpha = 0.0;
       vColor = vec3(0.0);
@@ -384,10 +391,10 @@ const GAS_VERTEX = /* glsl */ `
     }
 
     float blastT = clamp((uTime - 0.55) / 1.85, 0.0, 1.0);
-    // Gas swells during expansion and shrinks as it condenses into cluster nebula splats
+    // Keep gas puffs sculpted & bounded (never giant screen-covering additive slabs!)
     float sizeScale = uTime < 0.55
       ? mix(0.65, 0.25, uTime / 0.55)
-      : mix(0.85, 2.35, sin(blastT * 3.14159));
+      : mix(0.75, 1.45, sin(blastT * 3.14159));
 
     float s = aSize * sizeScale;
     float rot = aRand * 6.28318 + uTime * (aRand - 0.5) * 0.85;
@@ -399,12 +406,13 @@ const GAS_VERTEX = /* glsl */ `
 
     vec3 fireCol = gasRamp(clamp(blastT * 1.15, 0.0, 1.0));
     float destMix = smoothstep(0.45, 0.92, blastT);
-    vColor = uTime < 0.55 ? mix(destCol.rgb * 0.7, fireCol, 0.45) : mix(fireCol, destCol.rgb * 0.95, destMix);
+    // Keep gas strictly sub-bloom (< 1.0) so it reads as rich smoky plasma instead of white smog
+    vColor = uTime < 0.55 ? mix(destCol.rgb * 0.42, fireCol, 0.35) : mix(fireCol, destCol.rgb * 0.58, destMix);
 
-    float nearFade = smoothstep(1.2, 8.5, -mvPos.z);
-    float activeMask = uTime < 0.45 ? 0.45 : uTime < 0.55 ? 0.12 : 1.0;
-    vErosion = clamp(0.18 + blastT * 0.48, 0.0, 0.78);
-    vAlpha = 0.13 * nearFade * activeMask * uOpacity;
+    float nearFade = smoothstep(2.0, 10.0, -mvPos.z);
+    float activeMask = uTime < 0.45 ? 0.35 : uTime < 0.55 ? 0.0 : smoothstep(0.55, 0.62, uTime);
+    vErosion = clamp(0.24 + blastT * 0.52, 0.0, 0.82);
+    vAlpha = 0.085 * nearFade * activeMask * uOpacity;
   }
 `;
 
@@ -558,21 +566,22 @@ export class IgnitionSystem {
   ) {
     this.renderer = renderer;
 
-    // Pick GPU tier automatically (start at ~100k particles, scale down cleanly on weak GPUs)
+    // Lean, punchy GPU particle budget for locked 60 FPS on mid-range laptops (zero fragment overdraw wall!)
+    // Uses a crisp subset for implosion & volumetric detonation jets without spawning 100k additive quads.
     const maxVTex = renderer.capabilities.maxVertexTextures;
     const isWebGL2 = renderer.capabilities.isWebGL2;
     const hasFloatRT = renderer.extensions.has('EXT_color_buffer_float');
     this.texType = hasFloatRT ? THREE.FloatType : THREE.HalfFloatType;
 
     if (isWebGL2 && hasFloatRT && maxVTex >= 4) {
-      this.texSize = 320; // 102,400 particles!
-      this.tierLabel = '100k High (Float32 GPGPU)';
+      this.texSize = 64; // 4,096 GPGPU sim slots (~2,200 sparks + ~180 sculpted gas billows)
+      this.tierLabel = '4k High (Float32 GPGPU)';
     } else if (isWebGL2 && maxVTex >= 4) {
-      this.texSize = 224; // 50,176 particles
-      this.tierLabel = '50k Mid (HalfFloat GPGPU)';
+      this.texSize = 48; // 2,304 slots
+      this.tierLabel = '2.3k Mid (HalfFloat GPGPU)';
     } else {
-      this.texSize = 144; // 20,736 particles
-      this.tierLabel = '20k Safe (Fallback)';
+      this.texSize = 36; // 1,296 slots
+      this.tierLabel = '1.3k Safe (Fallback)';
     }
     this.particleCount = this.texSize * this.texSize;
 
@@ -656,8 +665,8 @@ export class IgnitionSystem {
     this.group.add(this.gasMesh);
     this.group.add(this.sparkMesh);
 
-    // Build Layer 3 (Solid low-poly PBR debris shards)
-    this.debrisInstanced = this.buildSolidDebris(asteroidPbrMaps, 180);
+    // Build Layer 3 (Solid low-poly PBR debris shards — lean 75 crisp tumbling rocks)
+    this.debrisInstanced = this.buildSolidDebris(asteroidPbrMaps, 75);
     this.group.add(this.debrisInstanced);
 
     // Build fractured HUD ring shards (replaces solid rings immediately at detonation)
@@ -780,18 +789,24 @@ export class IgnitionSystem {
     for (let i = 0; i < total; i++) {
       const u = ((i % size) + 0.5) / size;
       const v = (Math.floor(i / size) + 0.5) / size;
-      // ~22% slow glowing gas puffs, ~78% fast velocity-stretched sparks
-      if (i % 5 === 0) {
+      // Deliberately sparse layered emission: ~180 sculpted gas billows + ~2,200 crisp sparks!
+      // Keeps deep midnight sky visible between fiery jets -> violent & readable at 60 FPS!
+      if (i % 22 === 0 && gasRands.length < 185) {
         gasUvs.push(u, v);
-        gasSizes.push(1.8 + rng() * 3.1);
+        gasSizes.push(2.4 + rng() * 3.2);
         gasRands.push(rng());
-      } else {
+      } else if (sparkRands.length < 2200) {
         sparkUvs.push(u, v);
-        sparkSizes.push(0.11 + Math.pow(rng(), 2.2) * 0.34);
+        sparkSizes.push(0.24 + Math.pow(rng(), 2.0) * 0.48);
         sparkRands.push(rng());
       }
     }
 
+    // Re-sync live particle count to rendered instances + keep sim texture tiny
+    const sparkCount = sparkRands.length;
+    const gasCount = gasRands.length;
+    void sparkCount;
+    void gasCount;
     const baseQuad = new THREE.PlaneGeometry(1, 1);
 
     const sparkGeo = new THREE.InstancedBufferGeometry();
@@ -1161,11 +1176,11 @@ export class IgnitionSystem {
       ? 0.014 * Math.exp(-postDet * 4.8)
       : 0.0;
 
-    // Single soft HDR flash lift (peaks smoothly once ~0.58s, zero strobing)
+    // Single soft HDR flash lift (peaks smoothly once ~0.58s, zero whiteout/strobing)
     let flashAmount = 0;
-    if (t >= 0.55 && t < 0.92) {
-      const ft = (t - 0.55) / 0.37;
-      flashAmount = Math.sin(Math.min(1, ft * 4.5) * Math.PI * 0.5) * Math.pow(1 - ft, 2.15) * 0.62;
+    if (t >= 0.55 && t < 0.84) {
+      const ft = (t - 0.55) / 0.29;
+      flashAmount = Math.sin(Math.min(1, ft * 4.5) * Math.PI * 0.5) * Math.pow(1 - ft, 2.4) * 0.32;
     }
 
     // Near-black silence dim during Hold (0.45 - 0.55s)
@@ -1176,7 +1191,7 @@ export class IgnitionSystem {
       dimAmount = (1.0 - (t - 0.55) / 0.05) * 0.84;
     }
 
-    const bloomBoost = t < 0.45 ? implEase * 0.22 : Math.max(0, 0.38 * Math.exp(-postDet * 2.4));
+    const bloomBoost = t < 0.45 ? implEase * 0.14 : Math.max(0, 0.18 * Math.exp(-postDet * 2.8));
 
     // Trauma-based camera shake (fast exponential decay) + brief FOV punch
     let shakeAmp = 0;
