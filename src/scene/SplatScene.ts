@@ -202,50 +202,52 @@ const BORDER_FRAGMENT_SHADER = /* glsl */ `
   uniform float uActive;
   uniform float uStatus; // 0=read, 1=reading, 2=unread, 3=planned, 4=mystery
 
+  float sdBox(vec2 p, vec2 b) {
+    vec2 d = abs(p) - b;
+    return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+  }
+
   void main() {
     if (uOpacity <= 0.01) discard;
-    // Aspect matches cover plane (3.44 x 5.04)
-    vec2 p = vUv * vec2(3.44, 5.04);
-    vec2 halfSize = vec2(1.72, 2.52);
-    vec2 q = abs(p - halfSize);
-    float distEdge = max(halfSize.x - q.x, halfSize.y - q.y);
-    // Keep strictly the outer frame band around the cover
-    float frameMask = 1.0 - smoothstep(0.06, 0.145, distEdge);
+    // Exact centered frame surrounding the 3.20 x 4.80 cover on a 3.44 x 5.04 plane (no corner square artifacts!)
+    vec2 p = (vUv - 0.5) * vec2(3.44, 5.04);
+    float outerSd = sdBox(p, vec2(1.665, 2.465));
+    float innerSd = sdBox(p, vec2(1.595, 2.395));
+    float frameMask = (1.0 - smoothstep(-0.01, 0.018, outerSd)) * smoothstep(-0.018, 0.01, innerSd);
     if (frameMask <= 0.01) discard;
 
-    // Perimeter coordinate t in [0, 1) for traveling pulses & clean dashes
-    vec2 c = p - halfSize;
-    float perim = (atan(c.y / 2.52, c.x / 1.72) + 3.14159265) / 6.2831853;
+    // Continuous perimeter coordinate for clean traveling pulses & even dashes
+    float perim = (atan(p.y / 2.46, p.x / 1.66) + 3.14159265) / 6.2831853;
 
     vec3 col = vec3(0.878, 0.682, 0.376); // default antique brass (read)
     float alpha = frameMask;
 
     if (uStatus < 0.5) {
-      // READ: warm antique brass with subtle corner gleam when active
-      float corner = smoothstep(0.8, 1.45, length(c / halfSize));
-      col = mix(vec3(0.55, 0.45, 0.32), vec3(0.95, 0.78, 0.46), max(uActive, corner * 0.45));
-      alpha *= mix(0.62, 0.96, uActive);
+      // READ: clean warm antique-brass solid frame
+      float sheen = 0.85 + 0.15 * sin((perim - uTime * 0.09) * 6.2831853);
+      col = mix(vec3(0.62, 0.49, 0.32), vec3(0.95, 0.78, 0.46) * sheen, max(uActive * 0.9, 0.35));
+      alpha *= mix(0.65, 0.96, uActive);
     } else if (uStatus < 1.5) {
       // READING: emerald-jade with traveling comet pulse
       float comet = pow(0.5 + 0.5 * sin((perim - uTime * 0.24) * 6.2831853), 10.0);
-      col = mix(vec3(0.22, 0.74, 0.56), vec3(0.82, 1.55, 1.25), comet);
-      alpha *= mix(0.75, 1.0, max(uActive, comet));
+      col = mix(vec3(0.22, 0.74, 0.56), vec3(0.82, 1.48, 1.18), comet);
+      alpha *= mix(0.76, 1.0, max(uActive, comet));
     } else if (uStatus < 2.5) {
       // UNREAD: cool dashed slate blueprint
-      float dash = smoothstep(0.38, 0.52, fract(perim * 28.0));
-      col = vec3(0.49, 0.57, 0.71);
-      alpha *= dash * mix(0.58, 0.9, uActive);
+      float dash = smoothstep(0.36, 0.52, fract(perim * 28.0));
+      col = vec3(0.52, 0.60, 0.74);
+      alpha *= dash * mix(0.60, 0.92, uActive);
     } else if (uStatus < 3.5) {
       // PLANNED: dashed glowing iris-violet
       float dash = smoothstep(0.32, 0.48, fract(perim * 24.0 + uTime * 0.04));
-      float pulse = 0.78 + 0.22 * sin(uTime * 2.1);
-      col = vec3(0.65, 0.54, 0.98) * (1.0 + uActive * 0.28);
-      alpha *= dash * pulse * mix(0.68, 0.96, uActive);
+      float pulse = 0.80 + 0.20 * sin(uTime * 2.1);
+      col = vec3(0.66, 0.55, 0.98) * (1.0 + uActive * 0.24);
+      alpha *= dash * pulse * mix(0.70, 0.96, uActive);
     } else {
       // MYSTERY: amber-gold pulsing double-ticked compass border
-      float ticks = 0.55 + 0.45 * smoothstep(0.45, 0.65, abs(sin(perim * 36.0)));
-      float pulse = 0.72 + 0.28 * sin(uTime * 2.6);
-      col = vec3(0.96, 0.73, 0.26) * (1.0 + pulse * 0.45);
+      float ticks = 0.58 + 0.42 * smoothstep(0.45, 0.65, abs(sin(perim * 36.0)));
+      float pulse = 0.74 + 0.26 * sin(uTime * 2.6);
+      col = vec3(0.96, 0.73, 0.26) * (1.0 + pulse * 0.38);
       alpha *= ticks * mix(0.78, 1.0, uActive);
     }
 
@@ -300,29 +302,40 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
     vec3 cloudPos = r0.xyz + orb;
 
     // Exact pixel location on the tilted floating cover face
-    vec3 coverPos = r0.xyz + (r1.xyz * aTargetXY.x + r2.xyz * aTargetXY.y) * r2.w + r3.xyz * 0.04;
+    vec3 coverPos = r0.xyz + (r1.xyz * aTargetXY.x + r2.xyz * aTargetXY.y) * r2.w + r3.xyz * 0.03;
 
-    // Organic spiral curl arc while flying from cloud -> cover (or dissolving back!)
+    // Flowing elliptical stardust halo orbiting gracefully AROUND the settled cover perimeter (never speckling the face!)
+    float auraAngle = delay * 6.2831853 + uTime * (0.34 + aSwirl.y * 0.75);
+    float rx = (1.90 + sin(delay * 19.0 + uTime * 0.8) * 0.22) * r2.w;
+    float ry = (2.74 + cos(delay * 13.0 + uTime * 0.65) * 0.24) * r2.w;
+    float rz = sin(auraAngle * 2.0 + delay * 11.0) * 0.55 * r2.w;
+    vec3 auraPos = r0.xyz + r1.xyz * (cos(auraAngle) * rx) + r2.xyz * (sin(auraAngle) * ry) + r3.xyz * rz;
+
+    // Stage 1 (0 -> 0.72): Cloud orbits inward along curl arc to assemble exact cover face
     float arc = sin(easeM * 3.14159265);
     float swirlAngle = (1.0 - easeM) * 3.2 + delay * 6.28318;
-    vec3 swirlVec = (r1.xyz * cos(swirlAngle) + r2.xyz * sin(swirlAngle)) * (arc * (1.25 + delay * 1.4));
-    vec3 finalPos = mix(cloudPos, coverPos, easeM) + swirlVec;
+    vec3 swirlVec = (r1.xyz * cos(swirlAngle) + r2.xyz * sin(swirlAngle)) * (arc * (1.15 + delay * 1.25));
+    vec3 assembledPos = mix(cloudPos, coverPos, easeM) + swirlVec;
+
+    // Stage 2 (0.68 -> 1.0): Settled particles sweep outward into the living perimeter aura around the selected cover!
+    // On deselect (1.0 -> 0.0), this smoothly reverses: aura sweeps back inward across the cover and dissolves into the cloud.
+    float auraBlend = smoothstep(0.68, 1.0, morphRaw);
+    float auraEase = auraBlend * auraBlend * (3.0 - 2.0 * auraBlend);
+    vec3 finalPos = mix(assembledPos, auraPos, auraEase);
 
     vec4 mvPos = modelViewMatrix * vec4(finalPos, 1.0);
     gl_Position = projectionMatrix * mvPos;
 
     float dim = r1.w;
     float flash = r3.w;
-    float twinkle = 0.78 + 0.22 * sin(uTime * 3.2 + delay * 28.0);
-    // Brighter & crisp during assembly/dissolve, gently subdued once solid cover settles underneath
-    float settleFade = 1.0 - smoothstep(0.86, 1.0, morphRaw) * 0.78;
-    float sizeFactor = mix(1.0, 1.45, arc) + flash * 0.9;
-    gl_PointSize = clamp((1.2 + aSwirl.z * 1.55) * sizeFactor * (92.0 / max(-mvPos.z, 1.0)), 1.0, 18.0);
+    float twinkle = 0.76 + 0.24 * sin(uTime * 3.2 + delay * 28.0);
+    float sizeFactor = mix(1.0, 1.4, arc) + flash * 0.9 + auraEase * 0.12;
+    gl_PointSize = clamp((1.15 + aSwirl.z * 1.45) * sizeFactor * (90.0 / max(-mvPos.z, 1.0)), 1.0, 16.0);
 
-    // Push slightly into HDR so orbiting stardust catches subtle selective bloom!
-    float hdrBoost = mix(1.28, 1.85, arc) + flash * 1.65;
+    // Rich HDR glow during assembly/dissolve & flowing aura around the focused book
+    float hdrBoost = mix(1.25, 1.82, arc) + auraEase * 0.32 + flash * 1.6;
     vColor = aColor * hdrBoost;
-    vAlpha = dim * twinkle * settleFade * mix(0.68, 0.96, arc + flash * 0.5);
+    vAlpha = dim * twinkle * mix(0.68, 0.94, max(arc, auraEase * 0.78) + flash * 0.5);
   }
 `;
 
@@ -1364,12 +1377,14 @@ export class SplatScene {
         nextNodes.push(existing);
       } else {
         const mat = new THREE.MeshStandardMaterial({
-          color: new THREE.Color('#DEDEDE'),
+          color: new THREE.Color('#7E7E7E'),
+          emissive: new THREE.Color('#FFFFFF'),
+          emissiveIntensity: 0.42,
           bumpMap: this.paperPbrMaps.bumpMap,
-          bumpScale: 0.018,
+          bumpScale: 0.015,
           roughnessMap: this.paperPbrMaps.roughnessMap,
-          roughness: 0.78,
-          metalness: 0.04,
+          roughness: 0.80,
+          metalness: 0.03,
           transparent: true,
           opacity: 0,
           side: THREE.DoubleSide,
@@ -1488,6 +1503,7 @@ export class SplatScene {
     procTex.anisotropy = 4;
     node.coverMesh.material.map?.dispose();
     node.coverMesh.material.map = procTex;
+    node.coverMesh.material.emissiveMap = procTex;
     node.coverMesh.material.needsUpdate = true;
 
     // Immediately sample procedural cover into stardust colors
@@ -1507,6 +1523,7 @@ export class SplatScene {
         tex.needsUpdate = true;
         node.coverMesh.material.map?.dispose();
         node.coverMesh.material.map = tex;
+        node.coverMesh.material.emissiveMap = tex;
         node.coverMesh.material.needsUpdate = true;
 
         // Re-sample exact real artwork pixels into this book's orbiting stardust cloud!
@@ -2506,9 +2523,11 @@ export class SplatScene {
         node.coverMesh.material.depthWrite = !forceNoDepth;
 
         // Solid cover texture fades cleanly in once the stardust particles have converged into its silhouette!
-        const coverSolidAlpha = smoothstep(0.38, 0.88, node.morphProgress) * node.coverAlpha;
-        const neighborQuiet = heroNode && !isHero && !isHovered ? 0.84 : 1.0;
-        node.coverMesh.material.opacity = (node.isUnread ? 0.8 : node.isPlanned ? 0.86 : 0.99) * coverSolidAlpha * neighborQuiet;
+        const coverSolidAlpha = smoothstep(0.32, 0.78, node.morphProgress) * node.coverAlpha;
+        const neighborQuiet = heroNode && !isHero && !isHovered ? 0.86 : 1.0;
+        node.coverMesh.material.opacity = (node.isUnread ? 0.84 : node.isPlanned ? 0.90 : 1.0) * coverSolidAlpha * neighborQuiet;
+        // Calibrated self-illumination: dark covers read vibrantly & fully formed while white titles stay strictly < 1.02 bloom threshold
+        node.coverMesh.material.emissiveIntensity = isHero ? 0.58 : isHovered ? 0.42 : 0.22;
         node.coverShadow.material.opacity = (0.28 + heroEase * 0.58 + hoverEase * 0.25) * coverSolidAlpha;
 
         // Animated status-based SDF border (hide on transparent fanned stack decks)
