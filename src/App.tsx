@@ -7,7 +7,6 @@ import { InspectorPanel } from './components/InspectorPanel';
 import { AuthorModal } from './components/AuthorModal';
 import { JsonModal } from './components/JsonModal';
 import { InstanceModal } from './components/InstanceModal';
-import { IgnitionDebugPanel } from './components/IgnitionDebugPanel';
 
 export default function App() {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -37,10 +36,6 @@ export default function App() {
       return false;
     }
   });
-  const [debugTime, setDebugTime] = useState(0);
-  const [debugPhase, setDebugPhase] = useState('Implosion');
-  const [debugScrubbing, setDebugScrubbing] = useState(false);
-  const [debugMeta, setDebugMeta] = useState({ tier: '100k High', particleCount: 102400 });
   const [fetchingCovers, setFetchingCovers] = useState(false);
   const [fetchProgress, setFetchProgress] = useState<{
     index: number;
@@ -91,11 +86,6 @@ export default function App() {
       onIntroComplete: () => {
         setIntroActive(false);
         setIntroExploding(false);
-        setDebugScrubbing(false);
-      },
-      onIgnitionTick: (t, phase) => {
-        setDebugTime(t);
-        setDebugPhase(phase);
       },
       onPaletteExtracted: (bookId, palette) => {
         updateBook(bookId, { palette }).catch(() => {});
@@ -110,7 +100,6 @@ export default function App() {
       },
     });
     sceneRef.current = scene;
-    setDebugMeta(scene.getIgnitionMeta());
     return () => {
       scene.destroy();
       sceneRef.current = null;
@@ -169,7 +158,7 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (authorModalOpen || jsonModalOpen || instanceModalOpen) return;
-      if (introExploding && !debugScrubbing) {
+      if (introExploding) {
         e.preventDefault();
         sceneRef.current?.skipIgnition();
         return;
@@ -659,37 +648,6 @@ export default function App() {
           </div>
         </div>
       )}
-
-      {/* Temporary Debug Scrubber Overlay (isolated commit — revert to remove) */}
-      <IgnitionDebugPanel
-        t={debugTime}
-        phase={debugPhase}
-        tier={debugMeta.tier}
-        particleCount={debugMeta.particleCount}
-        scrubbing={debugScrubbing}
-        onScrub={(nextT) => {
-          setDebugScrubbing(true);
-          setDebugTime(nextT);
-          setIntroActive(false);
-          setIntroExploding(false);
-          sceneRef.current?.setScrubTime(nextT);
-        }}
-        onRelease={() => {
-          setDebugScrubbing(false);
-          sceneRef.current?.setScrubTime(null);
-          sceneRef.current?.skipIgnition();
-          setIntroActive(false);
-          setIntroExploding(false);
-        }}
-        onReplay={() => {
-          setDebugScrubbing(false);
-          setDebugTime(0);
-          setDebugPhase('Implosion');
-          setIntroExploding(false);
-          setIntroActive(true);
-          sceneRef.current?.replayIntro();
-        }}
-      />
 
       {/* Live Cover Fetch Progress HUD */}
       {fetchProgress && (
