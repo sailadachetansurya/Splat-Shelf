@@ -7,9 +7,17 @@ interface InstanceModalProps {
   open: boolean;
   onClose: () => void;
   onSwitched: (shelf: ShelfInstanceMeta) => void;
+  reducedParticles: boolean;
+  onToggleReducedParticles: (enabled: boolean) => void;
 }
 
-export function InstanceModal({ open, onClose, onSwitched }: InstanceModalProps) {
+export function InstanceModal({
+  open,
+  onClose,
+  onSwitched,
+  reducedParticles,
+  onToggleReducedParticles,
+}: InstanceModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [instances, setInstances] = useState<ShelfInstanceMeta[]>([]);
   const [activeId, setActiveId] = useState('default');
@@ -236,6 +244,43 @@ export function InstanceModal({ open, onClose, onSwitched }: InstanceModalProps)
             <Plus size={14} /> {busy ? 'Creating…' : 'Create & switch'}
           </button>
         </form>
+
+        <div className="cover-picker-box" style={{ borderColor: 'var(--hairline)', gap: 8 }}>
+          <div className="panel-kicker">Display &amp; Performance</div>
+          <label
+            htmlFor="reduce-particles-toggle"
+            style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              justifyContent: 'space-between',
+              gap: 14,
+              cursor: 'pointer',
+            }}
+          >
+            <span style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+              <span style={{ fontSize: '0.86rem', color: 'var(--parchment)', fontWeight: 500 }}>
+                Reduce particles (home galaxy)
+              </span>
+              <span style={{ fontSize: '0.76rem', color: 'var(--ink-muted)', lineHeight: 1.4 }}>
+                Thins background starfield, micro-cluster splats, idle stardust, and meteors for smoother FPS on low-end devices or a quieter sky. Leaves the landing black hole unchanged.
+              </span>
+            </span>
+            <input
+              id="reduce-particles-toggle"
+              type="checkbox"
+              checked={reducedParticles}
+              onChange={(e) => onToggleReducedParticles(e.target.checked)}
+              style={{
+                width: 18,
+                height: 18,
+                marginTop: 2,
+                accentColor: 'var(--brass)',
+                flexShrink: 0,
+                cursor: 'pointer',
+              }}
+            />
+          </label>
+        </div>
 
         <div className="cover-picker-box" style={{ borderColor: 'var(--hairline)', gap: 6 }}>
           <div className="panel-kicker">Spin Up Your Own Copy</div>

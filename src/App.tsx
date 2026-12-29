@@ -30,6 +30,13 @@ export default function App() {
   const [instanceModalOpen, setInstanceModalOpen] = useState(false);
   const [introActive, setIntroActive] = useState(() => !new URLSearchParams(window.location.search).has('skipIntro'));
   const [introExploding, setIntroExploding] = useState(false);
+  const [reducedParticles, setReducedParticles] = useState(() => {
+    try {
+      return localStorage.getItem('splatshelf.reducedParticles') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [debugTime, setDebugTime] = useState(0);
   const [debugPhase, setDebugPhase] = useState('Implosion');
   const [debugScrubbing, setDebugScrubbing] = useState(false);
@@ -123,6 +130,15 @@ export default function App() {
   useEffect(() => {
     sceneRef.current?.setKNeighbors(kNeighbors);
   }, [kNeighbors]);
+
+  useEffect(() => {
+    sceneRef.current?.setReducedParticles(reducedParticles);
+    try {
+      localStorage.setItem('splatshelf.reducedParticles', reducedParticles ? '1' : '0');
+    } catch {
+      // ignore storage quota / privacy mode errors
+    }
+  }, [reducedParticles, library !== null]);
 
   useEffect(() => {
     sceneRef.current?.setSelectedEntity(selected);
@@ -784,6 +800,11 @@ export default function App() {
       <InstanceModal
         open={instanceModalOpen}
         onClose={() => setInstanceModalOpen(false)}
+        reducedParticles={reducedParticles}
+        onToggleReducedParticles={(enabled) => {
+          setReducedParticles(enabled);
+          showToast(enabled ? 'Reduced home galaxy particles enabled.' : 'Full home galaxy particles restored.');
+        }}
         onSwitched={(shelf) => {
           setSelected(null);
           setSearchQuery('');

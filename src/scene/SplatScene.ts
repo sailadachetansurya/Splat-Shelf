@@ -283,6 +283,7 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
   uniform float uTime;
   uniform float uHeroIndex;
   uniform float uOnlyHero;
+  uniform float uReducedParticles;
 
   varying vec3 vColor;
   varying float vAlpha;
@@ -309,6 +310,22 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       gl_PointSize = 0.0;
       return;
+    }
+
+    // Reduced-particles preference (home galaxy only): thin particle count by ~2/3 and silence idle background dots
+    if (uReducedParticles > 0.5) {
+      if (!isHero && fract(aSwirl.x * 11.7) > 0.25) {
+        vAlpha = 0.0;
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        gl_PointSize = 0.0;
+        return;
+      }
+      if (isHero && fract(aSwirl.x * 11.7) > 0.52) {
+        vAlpha = 0.0;
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        gl_PointSize = 0.0;
+        return;
+      }
     }
     float u = (aNodeIndex + 0.5) / uTexWidth;
     vec4 r0 = texture2D(uNodeTex, vec2(u, 0.125)); // xyz=worldPos, w=morph(0..1)
@@ -392,8 +409,9 @@ const STARDUST_VERTEX_SHADER = /* glsl */ `
     gl_PointSize = clamp((1.15 + aSwirl.z * 1.48) * sizeFactor * (92.0 / max(-mvPos.z, 1.0)), 1.0, 16.0);
 
     float hdrBoost = mix(1.25, 1.82, arc) + swarmBlend * 0.35 + flash * 1.6;
+    float reducedMute = uReducedParticles > 0.5 && !isHero ? smoothstep(0.06, 0.32, morphRaw) : 1.0;
     vColor = aColor * hdrBoost;
-    vAlpha = dim * twinkle * neighborFade * mix(0.68, 0.94, max(arc, swarmBlend * 0.85) + flash * 0.5);
+    vAlpha = dim * twinkle * neighborFade * reducedMute * mix(0.68, 0.94, max(arc, swarmBlend * 0.85) + flash * 0.5);
   }
 `;
 
@@ -614,6 +632,7 @@ export class SplatScene {
   private clock = new THREE.Clock();
   private elapsed = 0;
   private reducedMotion = false;
+  private reducedParticles = false;
   private destroyed = false;
   private extractedCache = new Set<string>();
   private tempVec = new THREE.Vector3();
@@ -1216,6 +1235,10 @@ export class SplatScene {
 
   public setInspectorWidth(px: number) {
     this.inspectorWidthPx = Math.max(0, px);
+  }
+
+  public setReducedParticles(enabled: boolean) {
+    this.reducedParticles = enabled;
   }
 
   public skipIgnition() {
@@ -2032,6 +2055,7 @@ export class SplatScene {
         uTime: { value: 0 },
         uHeroIndex: { value: -1 },
         uOnlyHero: { value: 0.0 },
+        uReducedParticles: { value: 0.0 },
       },
       transparent: true,
       depthWrite: false,
@@ -2052,6 +2076,7 @@ export class SplatScene {
       uTime: { value: 0 },
       uHeroIndex: { value: -1 },
       uOnlyHero: { value: 1.0 },
+      uReducedParticles: { value: 0.0 },
     };
     heroMat.depthTest = false;
     this.stardustHeroPoints = new THREE.Points(geo, heroMat);
@@ -2629,7 +2654,9 @@ export class SplatScene {
       this.ignitionPass.uniforms.uChromaAmount.value = 0;
       this.ignitionPass.uniforms.uFlashAmount.value = 0;
       this.ignitionPass.uniforms.uDimAmount.value = 0;
-      (this.ambientPoints.material as THREE.PointsMaterial).opacity = 0.56;
+      (this.ambientPoints.material as THREE.PointsMaterial).opacity = this.reducedParticles ? 0.36 : 0.56;
+      this.ambientPoints.geometry.setDrawRange(0, this.reducedParticles ? 380 : 1350);
+      this.bloomPass.strength = this.reducedParticles ? 0.17 : 0.27;
       this.layoutLerpT = Math.min(1, this.layoutLerpT + (this.reducedMotion ? 1 : dt * 1.15));
       const e = 1 - Math.pow(1 - this.layoutLerpT, 3);
       for (const n of this.nodes) {
@@ -2641,7 +2668,9 @@ export class SplatScene {
       this.ignitionPass.uniforms.uChromaAmount.value = 0;
       this.ignitionPass.uniforms.uFlashAmount.value = 0;
       this.ignitionPass.uniforms.uDimAmount.value = 0;
-      (this.ambientPoints.material as THREE.PointsMaterial).opacity = 0.56;
+      (this.ambientPoints.material as THREE.PointsMaterial).opacity = this.reducedParticles ? 0.36 : 0.56;
+      this.ambientPoints.geometry.setDrawRange(0, this.reducedParticles ? 380 : 1350);
+      this.bloomPass.strength = this.reducedParticles ? 0.17 : 0.27;
     }
 
     // Gentle idle orbital drift when unfocused or during brain intro
@@ -2924,11 +2953,14 @@ export class SplatScene {
     if (this.stardustNodeTex && this.stardustPoints) {
       this.stardustNodeTex.needsUpdate = true;
       const heroVal = heroIndex !== null ? heroIndex : -1;
+      const reducedHome = this.reducedParticles && this.introState === 'done' ? 1.0 : 0.0;
       this.stardustPoints.material.uniforms.uTime.value = this.elapsed;
       this.stardustPoints.material.uniforms.uHeroIndex.value = heroVal;
+      this.stardustPoints.material.uniforms.uReducedParticles.value = reducedHome;
       if (this.stardustHeroPoints) {
         this.stardustHeroPoints.material.uniforms.uTime.value = this.elapsed;
         this.stardustHeroPoints.material.uniforms.uHeroIndex.value = heroVal;
+        this.stardustHeroPoints.material.uniforms.uReducedParticles.value = reducedHome;
       }
     }
 
@@ -2958,6 +2990,10 @@ export class SplatScene {
 
         // Cross-fade splats out cleanly as covers materialize, and blend seamlessly from ignition particles (zero pop!)
         const splatFade = 1 - smoothstep(0.12, 0.72, node.coverAlpha);
+        const lowHome = this.reducedParticles && this.introState === 'done';
+        const localSplatIdx = i - node.splatStart;
+        // In reduced-particles mode on home screen, thin extra micro-cluster splats & swirling stack knots
+        const thinSkip = lowHome && (m.isStack ? (!m.isHalo && localSplatIdx % 4 !== 0) : (!m.isHalo && localSplatIdx > 1));
         const introQuiet = this.introState === 'brain'
           ? 0.055
           : this.introState === 'exploding'
@@ -2978,8 +3014,8 @@ export class SplatScene {
                 : anchorNode
                   ? 0.26
                   : 0.36;
-        alphaArr[i] = baseAlpha * splatFade * node.currentDim * introQuiet * (isHovered ? 1.25 : 1.0);
-        sizeArr[i] = m.baseSize * (isHovered ? 1.22 : 1.0) * (1 - node.coverAlpha * 0.35) * (this.introState === 'brain' ? 0.48 : 1.0);
+        alphaArr[i] = thinSkip ? 0 : baseAlpha * (lowHome && m.isHalo ? 0.58 : 1.0) * splatFade * node.currentDim * introQuiet * (isHovered ? 1.25 : 1.0);
+        sizeArr[i] = m.baseSize * (lowHome && m.isHalo ? 0.72 : 1.0) * (isHovered ? 1.22 : 1.0) * (1 - node.coverAlpha * 0.35) * (this.introState === 'brain' ? 0.48 : 1.0);
       }
 
       this.splatOffsetAttr.needsUpdate = true;
@@ -3072,10 +3108,18 @@ export class SplatScene {
       this.meshAlphaAttr.needsUpdate = true;
     }
 
+    // Also ensure ambient starfield resets to full 1350 count on hero intro
+    if (this.introState !== 'done') {
+      this.ambientPoints.geometry.setDrawRange(0, 1350);
+    }
     this.ambientPoints.rotation.y += this.reducedMotion ? 0 : dt * 0.008;
     this.nebulaDome.material.uniforms.uTime.value = this.elapsed;
     this.grainPass.uniforms.uTime.value = this.elapsed;
     this.updateBackgroundCosmicEvents(dt);
+    // Quiet background meteors & pulsars in reduced-particles mode on home screen
+    const quietEvents = this.reducedParticles && this.introState === 'done';
+    for (const m of this.meteors) m.line.visible = !quietEvents;
+    for (const p of this.pulsars) p.mesh.visible = !quietEvents;
 
     // Apply non-destructive trauma shake + roll around the live OrbitControls pose
     if (activeShakeOffset && (activeShakeOffset.lengthSq() > 0.00001 || Math.abs(activeShakeRoll) > 0.00001)) {
