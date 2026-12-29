@@ -15,8 +15,20 @@ import {
   createAsteroidPbrMaps,
   createDisplacedAsteroidGeometry,
   createPaperPbrMaps,
+  createSpaceEnvironmentMap,
 } from './cosmicTextures';
 import type { AsteroidPbrMaps, PaperPbrMaps } from './cosmicTextures';
+import {
+  ACCRETION_DISK_FRAGMENT,
+  ACCRETION_DISK_VERTEX,
+  HUD_RING_FRAGMENT,
+  HUD_RING_VERTEX,
+  PHOTON_RING_FRAGMENT,
+  PHOTON_RING_VERTEX,
+} from './ignition/blackHoleShaders';
+import { IGNITION_POST_SHADER } from './ignition/IgnitionPostPass';
+import { IGNITION_DURATION, IgnitionSystem, getIgnitionPhase } from './ignition/IgnitionSystem';
+import type { IgnitionRingSpec } from './ignition/IgnitionSystem';
 
 function statusToCode(status: BookStatus | undefined): number {
   switch (status) {
@@ -90,8 +102,10 @@ export interface SplatSceneCallbacks {
   onFocusChange: (focus: { kind: 'book' | 'stack'; id: string; nearbyCount: number } | null) => void;
   onSelect: (entity: SelectedEntity) => void;
   onPaletteExtracted: (bookId: string, palette: string[]) => void;
+  onLayoutChange?: (mode: LayoutMode) => void;
   onIntroStart?: () => void;
   onIntroComplete?: () => void;
+  onIgnitionTick?: (t: number, phase: string) => void;
 }
 
 const SPLAT_VERTEX_SHADER = /* glsl */ `
@@ -139,11 +153,11 @@ const SPLAT_FRAGMENT_SHADER = /* glsl */ `
     vec2 d = (vUv - 0.5) * 2.0;
     float r2 = dot(d, d);
     if (r2 > 1.0) discard;
-    // HDR Milky-Way Gaussian falloff: exceeds bloom threshold (1.02) so ONLY splats & stars bloom, never book covers
-    float outer = exp(-r2 * 3.1);
-    float inner = exp(-r2 * 11.0) * 0.72;
-    float intensity = clamp(outer * 0.85 + inner, 0.0, 1.4);
-    vec3 hdrColor = vColor * (1.55 + inner * 1.15);
+    // Balanced Milky-Way Gaussian falloff: vivid hues without clipping clusters to white
+    float outer = exp(-r2 * 3.0);
+    float inner = exp(-r2 * 10.5) * 0.56;
+    float intensity = clamp(outer * 0.80 + inner, 0.0, 1.25);
+    vec3 hdrColor = vColor * (1.06 + inner * 0.56);
     gl_FragColor = vec4(hdrColor, intensity * vAlpha);
   }
 `;
@@ -493,9 +507,22 @@ export class SplatScene {
   private renderer: THREE.WebGLRenderer;
   private composer: EffectComposer;
   private bloomPass: UnrealBloomPass;
+  private ignitionPass: ShaderPass;
   private grainPass: ShaderPass;
   private paperPbrMaps: PaperPbrMaps;
   private asteroidPbrMaps: AsteroidPbrMaps;
+  private envMap: THREE.Texture;
+  private coreLight: THREE.PointLight;
+  private ignitionSystem: IgnitionSystem;
+  private baseFov = 48;
+  private baseCamPos = new THREE.Vector3(0, 5.5, 34);
+  private inspectorWidthPx = 370;
+  private scrubActive = false;
+  private scrubTime = 0;
+  private reducedFadeT = 0;
+  private jarvisHitRings: Array<{ mesh: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>; mode: LayoutMode }> = [];
+  private photonRing: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial> | null = null;
+  private ringSpecs: IgnitionRingSpec[] = [];
   private asteroids: Array<{
     mesh: THREE.Mesh;
     vel: THREE.Vector3;
@@ -596,9 +623,8 @@ export class SplatScene {
   private explodeTime = 0;
   private brainPosMap = new Map<string, THREE.Vector3>();
   private blackHoleCore: THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial> | null = null;
-  private accretionDisk: THREE.Mesh<THREE.RingGeometry, THREE.ShaderMaterial> | null = null;
+  private accretionDisk: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial> | null = null;
   private jarvisRings: Array<THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>> = [];
-  private shockwaveRing: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>;
   private brainGroup = new THREE.Group();
   private resizeObserver: ResizeObserver;
 
@@ -642,23 +668,36 @@ export class SplatScene {
     this.composer.addPass(new RenderPass(this.scene, this.camera));
     this.bloomPass = new UnrealBloomPass(
       new THREE.Vector2(width, height),
-      0.42, // strength: rich cosmic nebula glow
-      0.72, // radius: smooth atmospheric diffusion
-      1.02  // threshold: strictly above LDR book cover white (1.0) -> zero cover glow!
+      0.27, // reduced strength so nebula clusters retain vivid hue without clipping white
+      0.62, // controlled diffusion radius
+      1.04  // strictly above LDR book cover white (1.0) -> crisp covers, selective glow
     );
     this.composer.addPass(this.bloomPass);
+    // Gravitational lensing (intro) + noise-broken refraction + short chromatic aberration + single soft flash
+    this.ignitionPass = new ShaderPass(IGNITION_POST_SHADER);
+    this.ignitionPass.uniforms.uAspect.value = width / height;
+    this.composer.addPass(this.ignitionPass);
     // Procedural 35mm cinema grain + soft radial vignette (eliminates sky gradient banding)
     this.grainPass = new ShaderPass(GRAIN_VIGNETTE_SHADER);
     this.composer.addPass(this.grainPass);
     this.composer.addPass(new OutputPass());
 
+    // Low-intensity procedural environment map for PBR asteroids & solid debris ONLY
+    this.envMap = createSpaceEnvironmentMap(this.renderer);
+    this.scene.environment = this.envMap;
+
+    // Core singularity point light (lights solid PBR debris sharply during detonation)
+    this.coreLight = new THREE.PointLight('#FFD7A0', 24, 150, 1.4);
+    this.coreLight.position.set(0, 0, 0);
+    this.scene.add(this.coreLight);
+
     // Subtle 3-point observatory lighting for PBR paper covers & rocky background asteroids
-    const ambientLight = new THREE.AmbientLight('#D8E2F5', 0.88);
+    const ambientLight = new THREE.AmbientLight('#D8E2F5', 0.72);
     this.scene.add(ambientLight);
-    const keyLight = new THREE.DirectionalLight('#FFEED4', 0.95);
+    const keyLight = new THREE.DirectionalLight('#FFEED4', 0.88);
     keyLight.position.set(18, 22, 34);
     this.scene.add(keyLight);
-    const rimLight = new THREE.DirectionalLight('#64C8FF', 0.55);
+    const rimLight = new THREE.DirectionalLight('#64C8FF', 0.48);
     rimLight.position.set(-24, -10, -18);
     this.scene.add(rimLight);
 
@@ -724,7 +763,7 @@ export class SplatScene {
       new THREE.LineBasicMaterial({
         color: '#E8B86A',
         transparent: true,
-        opacity: 0.42,
+        opacity: 0.28,
         depthWrite: false,
       })
     );
@@ -732,25 +771,17 @@ export class SplatScene {
 
     this.scene.add(this.coverGroupRoot);
 
-    // Build J.A.R.V.I.S. pulsing event-horizon black hole intro
+    // Build centered relativistic black hole intro + interactive HUD selector rings
     this.buildJarvisBlackHole();
     this.scene.add(this.brainGroup);
 
-    this.shockwaveRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.86, 1.0, 96),
-      new THREE.MeshBasicMaterial({
-        color: '#6CEBFF',
-        transparent: true,
-        opacity: 0,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      })
-    );
-    this.scene.add(this.shockwaveRing);
+    // Build volumetric GPGPU ignition particle system (100k auto-scaled) + fractured shards
+    this.ignitionSystem = new IgnitionSystem(this.renderer, this.asteroidPbrMaps, this.ringSpecs);
+    this.scene.add(this.ignitionSystem.group);
 
-    // Dramatic slight 3/4 pitch showcasing the glowing accretion disk & concentric JARVIS rings
-    this.camera.position.set(0, 12, 34);
+    // Centered framing showcasing the accretion disk, photon ring, and interactive layout rings
+    this.camera.position.set(0, 5.5, 34);
+    this.baseCamPos.copy(this.camera.position);
 
     this.bindEvents();
 
@@ -804,11 +835,14 @@ export class SplatScene {
       const geo = createDisplacedAsteroidGeometry(i * 4.7 + 1.2);
       const mat = new THREE.MeshStandardMaterial({
         map: this.asteroidPbrMaps.map,
-        bumpMap: this.asteroidPbrMaps.bumpMap,
-        bumpScale: 0.14,
+        normalMap: this.asteroidPbrMaps.normalMap,
+        normalScale: new THREE.Vector2(1.15, 1.15),
         roughnessMap: this.asteroidPbrMaps.roughnessMap,
-        roughness: 0.92,
-        metalness: 0.14,
+        roughness: 0.9,
+        metalness: 0.22,
+        aoMap: this.asteroidPbrMaps.aoMap,
+        aoMapIntensity: 0.85,
+        envMapIntensity: 0.36,
       });
       const mesh = new THREE.Mesh(geo, mat);
       const scale = 0.75 + rng() * 1.45;
@@ -989,135 +1023,85 @@ export class SplatScene {
   private buildJarvisBlackHole() {
     // 1. Pitch-black light-swallowing event horizon core
     this.blackHoleCore = new THREE.Mesh(
-      new THREE.SphereGeometry(3.35, 48, 48),
-      new THREE.MeshBasicMaterial({ color: '#010205' })
+      new THREE.SphereGeometry(3.25, 48, 48),
+      new THREE.MeshBasicMaterial({ color: '#010104' })
     );
     this.brainGroup.add(this.blackHoleCore);
 
-    // 2. Swirling relativistic Doppler accretion disk (amber plasma fading into electric cyan)
-    const diskMat = new THREE.ShaderMaterial({
+    // 2. Thin camera-facing photon ring right outside the event horizon shadow
+    const photonMat = new THREE.ShaderMaterial({
       uniforms: {
         uTime: { value: 0 },
         uOpacity: { value: 1 },
         uCharge: { value: 0 },
       },
-      vertexShader: /* glsl */ `
-        varying vec2 vUv;
-        void main() {
-          vUv = uv;
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-        }
-      `,
-      fragmentShader: /* glsl */ `
-        varying vec2 vUv;
-        uniform float uTime;
-        uniform float uOpacity;
-        uniform float uCharge;
+      vertexShader: PHOTON_RING_VERTEX,
+      fragmentShader: PHOTON_RING_FRAGMENT,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.photonRing = new THREE.Mesh(new THREE.PlaneGeometry(10.0, 10.0), photonMat);
+    this.photonRing.renderOrder = 6;
+    this.brainGroup.add(this.photonRing);
 
-        float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-        float noise(vec2 p) {
-          vec2 i = floor(p); vec2 f = fract(p);
-          f = f * f * (3.0 - 2.0 * f);
-          return mix(
-            mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
-            mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
-            f.y
-          );
-        }
-
-        void main() {
-          vec2 p = (vUv - 0.5) * 2.0;
-          float r = length(p);
-          if (r < 0.29 || r > 1.0) discard;
-          float ang = atan(p.y, p.x);
-
-          // Photon ring razor edge right outside event horizon
-          float photonRing = exp(-pow((r - 0.34) * 28.0, 2.0));
-          // Swirling turbulent plasma bands
-          float swirl = noise(vec2(r * 14.0 - uTime * 0.65, ang * 3.0 + r * 8.0 - uTime * 1.1));
-          float swirl2 = noise(vec2(r * 22.0, ang * 5.0 - uTime * 1.55));
-          float diskMask = smoothstep(0.30, 0.38, r) * (1.0 - smoothstep(0.58, 0.98, r));
-          float bands = (0.45 + 0.55 * swirl) * (0.62 + 0.38 * swirl2);
-
-          // Warm golden-amber near core fading into electric cyan outer rim
-          vec3 coreGold = vec3(1.55, 0.92, 0.36);
-          vec3 midAmber = vec3(0.95, 0.44, 0.16);
-          vec3 outerCyan = vec3(0.18, 0.85, 1.15);
-          vec3 col = mix(coreGold, midAmber, smoothstep(0.32, 0.55, r));
-          col = mix(col, outerCyan, smoothstep(0.58, 0.90, r));
-          col += vec3(1.85, 1.55, 1.1) * photonRing * (0.9 + uCharge * 1.2);
-          col *= 1.0 + uCharge * 1.35;
-
-          float alpha = clamp((diskMask * bands * 0.72 + photonRing * 0.92) * uOpacity, 0.0, 1.0);
-          gl_FragColor = vec4(col, alpha);
-        }
-      `,
+    // 3. Domain-warped Doppler-beamed relativistic accretion disk
+    const diskMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uOpacity: { value: 1 },
+        uCharge: { value: 0 },
+        uSpinSpeed: { value: 0 },
+        uCameraPos: { value: this.camera.position.clone() },
+      },
+      vertexShader: ACCRETION_DISK_VERTEX,
+      fragmentShader: ACCRETION_DISK_FRAGMENT,
       transparent: true,
       depthWrite: false,
       side: THREE.DoubleSide,
       blending: THREE.AdditiveBlending,
     });
-    this.accretionDisk = new THREE.Mesh(new THREE.RingGeometry(3.3, 12.2, 96, 1), diskMat);
-    // Replace UVs to cover full square [-1..1] easily
-    this.accretionDisk.geometry.dispose();
-    const diskPlane = new THREE.PlaneGeometry(24.0, 24.0);
-    this.accretionDisk.geometry = diskPlane as unknown as THREE.RingGeometry;
-    this.accretionDisk.rotation.x = Math.PI * 0.41;
-    this.accretionDisk.rotation.y = 0.22;
+    this.accretionDisk = new THREE.Mesh(new THREE.PlaneGeometry(24.5, 24.5), diskMat);
+    this.accretionDisk.rotation.x = Math.PI * 0.43;
+    this.accretionDisk.rotation.y = 0.16;
     this.brainGroup.add(this.accretionDisk);
 
-    // 3. Three Counter-Rotating J.A.R.V.I.S. Concentric HUD Arc Rings
-    const ringConfigs = [
-      { size: 11.4, inner: 0.72, outer: 0.77, segs: 16.0, speed: 0.35, color: new THREE.Color('#28E2FF'), tiltX: 0.18, tiltY: -0.1 },
-      { size: 15.0, inner: 0.78, outer: 0.825, segs: 36.0, speed: -0.22, color: new THREE.Color('#F2B95A'), tiltX: -0.24, tiltY: 0.16 },
-      { size: 19.2, inner: 0.84, outer: 0.865, segs: 60.0, speed: 0.12, color: new THREE.Color('#4B8BFF'), tiltX: 0.08, tiltY: 0.28 },
+    // 4. Three interactive counter-rotating HUD rings mapped to Chaos / Clustered / Chromatic
+    const ringConfigs: Array<{
+      mode: LayoutMode;
+      size: number;
+      inner: number;
+      outer: number;
+      segs: number;
+      speed: number;
+      color: THREE.Color;
+      tiltX: number;
+      tiltY: number;
+    }> = [
+      { mode: 'chaos', size: 12.2, inner: 0.72, outer: 0.77, segs: 16.0, speed: 0.32, color: new THREE.Color('#28E2FF'), tiltX: 0.16, tiltY: -0.09 },
+      { mode: 'clustered', size: 15.8, inner: 0.78, outer: 0.825, segs: 36.0, speed: -0.20, color: new THREE.Color('#F2B95A'), tiltX: -0.20, tiltY: 0.14 },
+      { mode: 'chromatic', size: 19.6, inner: 0.84, outer: 0.865, segs: 60.0, speed: 0.11, color: new THREE.Color('#4B8BFF'), tiltX: 0.08, tiltY: 0.22 },
     ];
+
     this.jarvisRings = [];
+    this.jarvisHitRings = [];
+    this.ringSpecs = [];
+
     for (const cfg of ringConfigs) {
       const rMat = new THREE.ShaderMaterial({
         uniforms: {
           uTime: { value: 0 },
           uOpacity: { value: 1 },
           uCharge: { value: 0 },
+          uSelected: { value: cfg.mode === this.layoutMode ? 1 : 0 },
           uColor: { value: cfg.color },
           uInner: { value: cfg.inner },
           uOuter: { value: cfg.outer },
           uSegs: { value: cfg.segs },
           uSpeed: { value: cfg.speed },
         },
-        vertexShader: /* glsl */ `
-          varying vec2 vUv;
-          void main() {
-            vUv = uv;
-            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-          }
-        `,
-        fragmentShader: /* glsl */ `
-          varying vec2 vUv;
-          uniform float uTime;
-          uniform float uOpacity;
-          uniform float uCharge;
-          uniform vec3 uColor;
-          uniform float uInner;
-          uniform float uOuter;
-          uniform float uSegs;
-          uniform float uSpeed;
-
-          void main() {
-            vec2 p = (vUv - 0.5) * 2.0;
-            float r = length(p);
-            float ang = (atan(p.y, p.x) + 3.14159265) / 6.2831853;
-            float band = smoothstep(uInner - 0.006, uInner, r) * (1.0 - smoothstep(uOuter, uOuter + 0.006, r));
-            // Precision segmented arc ticks + sweeping radar arc
-            float ticks = smoothstep(0.35, 0.55, fract((ang + uTime * uSpeed * 0.12) * uSegs));
-            float bigArc = smoothstep(0.18, 0.35, sin((ang * 6.2831853) * 2.0 + uTime * uSpeed * 2.2));
-            float thinLine = smoothstep(uOuter + 0.018, uOuter + 0.022, r) * (1.0 - smoothstep(uOuter + 0.026, uOuter + 0.030, r));
-            float mask = max(band * max(ticks * 0.48, bigArc * 0.85), thinLine * 0.32);
-            if (mask <= 0.01) discard;
-            vec3 hdr = uColor * (1.28 + uCharge * 1.45);
-            gl_FragColor = vec4(hdr, mask * 0.82 * uOpacity);
-          }
-        `,
+        vertexShader: HUD_RING_VERTEX,
+        fragmentShader: HUD_RING_FRAGMENT,
         transparent: true,
         depthWrite: false,
         side: THREE.DoubleSide,
@@ -1128,14 +1112,98 @@ export class SplatScene {
       rMesh.rotation.y = cfg.tiltY;
       this.jarvisRings.push(rMesh);
       this.brainGroup.add(rMesh);
+
+      // Matching invisible raycast hit annulus so clicking any ring selects its layout
+      const half = cfg.size * 0.5;
+      const hitInner = half * (cfg.inner - 0.06);
+      const hitOuter = half * (cfg.outer + 0.06);
+      const hitGeo = new THREE.RingGeometry(hitInner, hitOuter, 48);
+      const hitMat = new THREE.MeshBasicMaterial({
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      const hitMesh = new THREE.Mesh(hitGeo, hitMat);
+      hitMesh.rotation.x = cfg.tiltX;
+      hitMesh.rotation.y = cfg.tiltY;
+      this.brainGroup.add(hitMesh);
+      this.jarvisHitRings.push({ mesh: hitMesh, mode: cfg.mode });
+
+      // Store ring geometry metrics so IgnitionSystem fractures these exact rings into tumbling shards
+      this.ringSpecs.push({
+        radius: half * (cfg.inner + cfg.outer) * 0.5,
+        width: half * (cfg.outer - cfg.inner) * 1.4,
+        color: cfg.color.clone(),
+        tiltX: cfg.tiltX,
+        tiltY: cfg.tiltY,
+      });
     }
   }
 
+  private syncIgnitionDestinations() {
+    if (this.nodes.length === 0) return;
+    const list = this.nodes.map((n) => ({
+      pos: n.layouts[this.layoutMode].clone(),
+      startPos: (this.brainPosMap.get(n.key) || n.pos).clone(),
+      color: new THREE.Color(n.isUnread ? '#7490BD' : n.palette[0] || '#D4A359'),
+      spread: n.kind === 'stack' ? 2.4 : n.isMystery ? 2.1 : 1.35,
+    }));
+    this.ignitionSystem.syncDestinations(list);
+  }
+
+  public getIgnitionMeta() {
+    return {
+      duration: IGNITION_DURATION,
+      tier: this.ignitionSystem.tierLabel,
+      particleCount: this.ignitionSystem.particleCount,
+    };
+  }
+
+  public setScrubTime(t: number | null) {
+    if (t === null) {
+      this.scrubActive = false;
+      return;
+    }
+    const clamped = Math.max(0, Math.min(IGNITION_DURATION, t));
+    if (!this.scrubActive) {
+      this.syncIgnitionDestinations();
+      this.scrubActive = true;
+    }
+    this.scrubTime = clamped;
+    this.introState = clamped >= IGNITION_DURATION ? 'done' : 'exploding';
+    this.explodeTime = clamped;
+    this.brainGroup.visible = clamped < 0.55;
+    this.focusedNodeIndex = null;
+    this.selectedNodeIndex = null;
+    this.callbacks.onIgnitionTick?.(clamped, getIgnitionPhase(clamped).label);
+  }
+
+  public setInspectorWidth(px: number) {
+    this.inspectorWidthPx = Math.max(0, px);
+  }
+
+  public skipIgnition() {
+    this.setSkipIntro(true);
+  }
+
   public setSkipIntro(skip: boolean) {
-    if (skip && this.introState !== 'done') {
+    if (skip && (this.introState !== 'done' || this.scrubActive)) {
+      this.scrubActive = false;
       this.introState = 'done';
+      this.explodeTime = IGNITION_DURATION;
+      this.reducedFadeT = 0;
       this.brainGroup.visible = false;
-      this.shockwaveRing.material.opacity = 0;
+      this.ignitionSystem.group.visible = false;
+      this.ignitionPass.uniforms.uLensStrength.value = 0;
+      this.ignitionPass.uniforms.uRefractStrength.value = 0;
+      this.ignitionPass.uniforms.uChromaAmount.value = 0;
+      this.ignitionPass.uniforms.uFlashAmount.value = 0;
+      this.ignitionPass.uniforms.uDimAmount.value = 0;
+      this.coreLight.intensity = 10;
+      this.bloomPass.strength = 0.27;
+      this.camera.fov = this.baseFov;
+      this.camera.updateProjectionMatrix();
       this.camera.position.copy(DEFAULT_CAMERA_POS);
       this.controls.target.set(0, 0, 0);
       for (const n of this.nodes) {
@@ -1148,40 +1216,69 @@ export class SplatScene {
 
   public explodeIntro() {
     if (this.introState !== 'brain') return;
+    this.scrubActive = false;
     this.introState = 'exploding';
     this.explodeTime = 0;
+    this.reducedFadeT = 0;
     this.focusedNodeIndex = null;
     this.selectedNodeIndex = null;
+    this.syncIgnitionDestinations();
+    this.ignitionSystem.resetSimulation();
+    this.baseCamPos.copy(this.camera.position);
     this.camGoalTarget = new THREE.Vector3(0, 0, 0);
-    this.camGoalPos = DEFAULT_CAMERA_POS.clone();
+    this.camGoalPos = this.reducedMotion ? DEFAULT_CAMERA_POS.clone() : new THREE.Vector3(0, 8, 56);
     this.callbacks.onIntroStart?.();
   }
 
   public replayIntro() {
+    this.scrubActive = false;
     this.introState = 'brain';
     this.explodeTime = 0;
+    this.reducedFadeT = 0;
     this.focusedNodeIndex = null;
     this.selectedNodeIndex = null;
     this.inspectorOpen = false;
     this.brainGroup.visible = true;
     this.brainGroup.scale.setScalar(1);
+    this.ignitionSystem.group.visible = false;
+    if (this.blackHoleCore) {
+      this.blackHoleCore.visible = true;
+      this.blackHoleCore.scale.setScalar(1);
+    }
+    if (this.photonRing) {
+      this.photonRing.visible = true;
+      this.photonRing.material.uniforms.uOpacity.value = 1;
+      this.photonRing.material.uniforms.uCharge.value = 0;
+    }
     if (this.accretionDisk) {
+      this.accretionDisk.visible = true;
       this.accretionDisk.material.uniforms.uOpacity.value = 1;
       this.accretionDisk.material.uniforms.uCharge.value = 0;
+      this.accretionDisk.material.uniforms.uSpinSpeed.value = 0;
     }
     for (const r of this.jarvisRings) {
+      r.visible = true;
       r.material.uniforms.uOpacity.value = 1;
       r.material.uniforms.uCharge.value = 0;
     }
-    this.shockwaveRing.material.opacity = 0;
+    this.ignitionPass.uniforms.uRefractStrength.value = 0;
+    this.ignitionPass.uniforms.uChromaAmount.value = 0;
+    this.ignitionPass.uniforms.uFlashAmount.value = 0;
+    this.ignitionPass.uniforms.uDimAmount.value = 0;
+    this.coreLight.intensity = 24;
+    this.bloomPass.strength = 0.27;
+    this.camera.fov = this.baseFov;
+    this.camera.updateProjectionMatrix();
     this.camGoalTarget = new THREE.Vector3(0, 0, 0);
-    this.camGoalPos = new THREE.Vector3(0, 12, 34);
+    this.camGoalPos = new THREE.Vector3(0, 5.5, 34);
+    this.baseCamPos.copy(this.camGoalPos);
     for (const n of this.nodes) {
       const bp = this.brainPosMap.get(n.key);
       if (bp) n.pos.copy(bp);
       n.morphProgress = 0;
       n.coverAlpha = 0;
     }
+    this.syncIgnitionDestinations();
   }
 
   private createAmbientDust(): THREE.Points {
@@ -1512,6 +1609,9 @@ export class SplatScene {
     this.rebuildSplats();
     this.rebuildStardust();
     this.rebuildProximityMesh();
+    if (this.introState !== 'done') {
+      this.syncIgnitionDestinations();
+    }
 
     if (prevFocusKey) {
       const idx = this.nodes.findIndex((n) => n.key === prevFocusKey);
@@ -1998,6 +2098,14 @@ export class SplatScene {
       node.targetPos.copy(node.layouts[mode]);
     }
     this.layoutLerpT = 0;
+    // Highlight matching ring on hero black hole intro
+    this.jarvisHitRings.forEach((h, i) => {
+      const r = this.jarvisRings[i];
+      if (r) r.material.uniforms.uSelected.value = h.mode === mode ? 1 : 0;
+    });
+    if (this.introState !== 'done') {
+      this.syncIgnitionDestinations();
+    }
     this.rebuildProximityMesh();
     this.recomputeKNearest();
     this.emitFocusInfo();
@@ -2057,8 +2165,16 @@ export class SplatScene {
       const dir = this.camera.position.clone().sub(this.controls.target).normalize();
       if (dir.lengthSq() < 0.01) dir.set(0, 0.12, 1).normalize();
       const dist = Math.max(18, this.focusSphereRadius * 2.15);
-      // Offset camera target slightly right when inspector is open so the hero sits cleanly centered in open canvas
-      const rightOffset = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion).multiplyScalar(this.inspectorOpen ? 3.2 : 0);
+      // Compute exact world-space horizontal shift so the focused book centers in the area NOT covered by the side panel
+      let shiftRight = 0;
+      if (this.inspectorOpen) {
+        const vw = Math.max(this.container.clientWidth, 1);
+        const panelFrac = Math.min(0.48, this.inspectorWidthPx / vw);
+        const visHeight = 2 * Math.tan(THREE.MathUtils.degToRad(this.baseFov * 0.5)) * dist;
+        const visWidth = visHeight * this.camera.aspect;
+        shiftRight = visWidth * (panelFrac * 0.5);
+      }
+      const rightOffset = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion).multiplyScalar(shiftRight);
       this.camGoalTarget = p.clone().add(rightOffset);
       this.camGoalPos = this.camGoalTarget.clone().addScaledVector(dir, dist);
     }
@@ -2099,13 +2215,21 @@ export class SplatScene {
     this.pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     this.pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
 
-    // Hide hover tooltip during intro, show pointer over clickable black hole core
+    // Hide hover tooltip during intro, show pointer over clickable black hole core OR layout selector rings
     if (this.introState === 'brain') {
-      if (this.blackHoleCore) {
-        this.raycaster.setFromCamera(this.pointer, this.camera);
-        const bhHits = this.raycaster.intersectObject(this.blackHoleCore, false);
-        this.renderer.domElement.style.cursor = bhHits.length > 0 ? 'pointer' : 'grab';
+      this.raycaster.setFromCamera(this.pointer, this.camera);
+      let overInteractive = false;
+      if (this.blackHoleCore && this.raycaster.intersectObject(this.blackHoleCore, false).length > 0) {
+        overInteractive = true;
+      } else {
+        for (const hr of this.jarvisHitRings) {
+          if (this.raycaster.intersectObject(hr.mesh, false).length > 0) {
+            overInteractive = true;
+            break;
+          }
+        }
       }
+      this.renderer.domElement.style.cursor = overInteractive ? 'pointer' : 'grab';
       this.callbacks.onHover(null);
       return;
     }
@@ -2143,11 +2267,24 @@ export class SplatScene {
     const moveDist = Math.hypot(e.clientX - this.pointerDownPos.x, e.clientY - this.pointerDownPos.y);
     if (moveDist > 6) return; // Ignore orbit drags
 
-    if (this.introState === 'brain' && this.blackHoleCore) {
+    // During live explosion playback (when not scrubbing), any click skips immediately to the settled state
+    if (this.introState === 'exploding' && !this.scrubActive) {
+      this.skipIgnition();
+      return;
+    }
+
+    if (this.introState === 'brain') {
       this.raycaster.setFromCamera(this.pointer, this.camera);
-      const bhHits = this.raycaster.intersectObject(this.blackHoleCore, false);
-      if (bhHits.length > 0) {
+      if (this.blackHoleCore && this.raycaster.intersectObject(this.blackHoleCore, false).length > 0) {
         this.explodeIntro();
+        return;
+      }
+      for (const hr of this.jarvisHitRings) {
+        if (this.raycaster.intersectObject(hr.mesh, false).length > 0) {
+          this.setLayoutMode(hr.mode);
+          this.callbacks.onLayoutChange?.(hr.mode);
+          return;
+        }
       }
       return;
     }
@@ -2173,13 +2310,21 @@ export class SplatScene {
   };
 
   private onDoubleClick = () => {
-    // Hide hover tooltip during intro, show pointer over clickable black hole core
+    // Hide hover tooltip during intro, show pointer over clickable black hole core OR layout selector rings
     if (this.introState === 'brain') {
-      if (this.blackHoleCore) {
-        this.raycaster.setFromCamera(this.pointer, this.camera);
-        const bhHits = this.raycaster.intersectObject(this.blackHoleCore, false);
-        this.renderer.domElement.style.cursor = bhHits.length > 0 ? 'pointer' : 'grab';
+      this.raycaster.setFromCamera(this.pointer, this.camera);
+      let overInteractive = false;
+      if (this.blackHoleCore && this.raycaster.intersectObject(this.blackHoleCore, false).length > 0) {
+        overInteractive = true;
+      } else {
+        for (const hr of this.jarvisHitRings) {
+          if (this.raycaster.intersectObject(hr.mesh, false).length > 0) {
+            overInteractive = true;
+            break;
+          }
+        }
       }
+      this.renderer.domElement.style.cursor = overInteractive ? 'pointer' : 'grab';
       this.callbacks.onHover(null);
       return;
     }
@@ -2237,6 +2382,7 @@ export class SplatScene {
     this.renderer.setSize(width, height);
     this.composer.setSize(width, height);
     this.bloomPass.setSize(width, height);
+    this.ignitionPass.uniforms.uAspect.value = width / height;
   }
 
   private animate = () => {
@@ -2246,21 +2392,40 @@ export class SplatScene {
     const dt = Math.min(this.clock.getDelta(), 0.05);
     this.elapsed += dt;
 
-    // J.A.R.V.I.S. pulsing event-horizon black hole intro -> Big-Bang galaxy explosion
+    let activeShakeOffset: THREE.Vector3 | null = null;
+    let activeShakeRoll = 0;
+
+    // Centered relativistic black hole intro -> volumetric GPGPU explosion
     if (this.introState === 'brain') {
       this.brainGroup.visible = true;
-      const pulseScale = 1.0 + Math.sin(this.elapsed * 2.1) * 0.025;
-      this.brainGroup.scale.setScalar(pulseScale);
+      this.ignitionSystem.group.visible = false;
+      this.brainGroup.scale.setScalar(1.0 + Math.sin(this.elapsed * 2.0) * 0.018);
+
+      if (this.blackHoleCore) {
+        this.blackHoleCore.visible = true;
+        this.blackHoleCore.scale.setScalar(1);
+      }
+      if (this.photonRing) {
+        this.photonRing.visible = true;
+        this.photonRing.quaternion.copy(this.camera.quaternion);
+        this.photonRing.material.uniforms.uTime.value = this.elapsed;
+        this.photonRing.material.uniforms.uOpacity.value = 1.0;
+        this.photonRing.material.uniforms.uCharge.value = 0.05 + 0.05 * Math.sin(this.elapsed * 2.1);
+      }
       if (this.accretionDisk) {
+        this.accretionDisk.visible = true;
         this.accretionDisk.material.uniforms.uTime.value = this.elapsed;
         this.accretionDisk.material.uniforms.uOpacity.value = 1.0;
-        this.accretionDisk.material.uniforms.uCharge.value = 0.08 + 0.08 * Math.sin(this.elapsed * 2.6);
+        this.accretionDisk.material.uniforms.uCharge.value = 0.06 + 0.06 * Math.sin(this.elapsed * 2.4);
+        this.accretionDisk.material.uniforms.uSpinSpeed.value = 0;
+        this.accretionDisk.material.uniforms.uCameraPos.value.copy(this.camera.position);
       }
       for (const r of this.jarvisRings) {
+        r.visible = true;
         r.material.uniforms.uTime.value = this.elapsed;
         r.material.uniforms.uOpacity.value = 1.0;
-        r.material.uniforms.uCharge.value = 0.05 + 0.06 * Math.sin(this.elapsed * 2.0);
-        r.rotation.z += dt * (r.material.uniforms.uSpeed.value as number) * 0.5;
+        r.material.uniforms.uCharge.value = 0.04 + 0.04 * Math.sin(this.elapsed * 2.0);
+        r.rotation.z += dt * (r.material.uniforms.uSpeed.value as number) * 0.42;
       }
       for (const n of this.nodes) {
         const orb = this.orbitMeta.get(n.key);
@@ -2273,80 +2438,154 @@ export class SplatScene {
           );
           this.tempVec.applyAxisAngle(this.orbitTiltAxis, 0.36);
           n.pos.lerp(this.tempVec, 1 - Math.exp(-dt * 5));
-          // Keep brainPosMap synced so explosion blasts from exact live revolving orbit position!
           this.brainPosMap.set(n.key, n.pos.clone());
         }
       }
-      this.bloomPass.strength = 0.42 + Math.sin(this.elapsed * 2.1) * 0.06;
+
+      // Project black hole center to UV space for screen-space gravitational lensing
+      this.tempVec.set(0, 0, 0).project(this.camera);
+      this.ignitionPass.uniforms.uBlackHoleUv.value.set(this.tempVec.x * 0.5 + 0.5, this.tempVec.y * 0.5 + 0.5);
+      this.ignitionPass.uniforms.uLensStrength.value = 0.092;
+      this.ignitionPass.uniforms.uLensRadius.value = 0.088;
+      this.ignitionPass.uniforms.uRefractStrength.value = 0;
+      this.ignitionPass.uniforms.uChromaAmount.value = 0;
+      this.ignitionPass.uniforms.uFlashAmount.value = 0;
+      this.ignitionPass.uniforms.uDimAmount.value = 0;
+      this.coreLight.intensity = 28;
+      this.bloomPass.strength = 0.28 + Math.sin(this.elapsed * 1.9) * 0.03;
+      (this.ambientPoints.material as THREE.PointsMaterial).opacity = 0.30;
     } else if (this.introState === 'exploding') {
-      this.explodeTime += this.reducedMotion ? dt * 3.0 : dt;
-      const t = this.explodeTime;
-
-      // Phase 1 (0 -> 0.34s): Gravitational collapse & photon ring ignition
-      if (t < 0.34) {
-        const charge = t / 0.34;
-        const contract = 1.0 - charge * 0.42;
-        this.brainGroup.scale.setScalar(contract);
-        if (this.accretionDisk) {
-          this.accretionDisk.material.uniforms.uTime.value = this.elapsed * 3.0;
-          this.accretionDisk.material.uniforms.uCharge.value = charge * 1.4;
-        }
-        for (const r of this.jarvisRings) {
-          r.material.uniforms.uCharge.value = charge * 1.3;
-          r.rotation.z += dt * (r.material.uniforms.uSpeed.value as number) * 4.5;
-        }
-        for (const n of this.nodes) {
-          const bp = this.brainPosMap.get(n.key);
-          if (bp) n.pos.copy(bp).multiplyScalar(0.88 + (1 - charge) * 0.12);
-        }
-        this.bloomPass.strength = 0.44 + charge * 0.72;
-      } else {
-        // Phase 2 & 3 (0.34 -> 2.45s): Singularity Big-Bang -> ease-out-expo settle into galaxy!
-        const bt = Math.min(1, (t - 0.34) / 2.1);
-        const settleEase = bt === 1 ? 1 : 1 - Math.pow(2, -7.2 * bt);
-        const burstArc = Math.sin(Math.min(1, bt * 2.2) * Math.PI) * (1 - bt);
-
-        // Expanding shockwave ring
-        this.shockwaveRing.quaternion.copy(this.camera.quaternion);
-        this.shockwaveRing.scale.setScalar(2 + bt * 76);
-        this.shockwaveRing.material.opacity = Math.max(0, (1 - bt * 1.42) * 0.9);
-
-        // Dissolve black hole core & rings as the galaxy is born
-        const bhFade = Math.max(0, 1 - bt * 2.6);
-        this.brainGroup.scale.setScalar(0.58 + bt * 3.6);
-        if (this.accretionDisk) {
-          this.accretionDisk.material.uniforms.uOpacity.value = bhFade;
-        }
-        for (const r of this.jarvisRings) {
-          r.material.uniforms.uOpacity.value = bhFade;
-          r.rotation.z += dt * (r.material.uniforms.uSpeed.value as number) * 3.0;
-        }
-        if (this.blackHoleCore) this.blackHoleCore.visible = bhFade > 0.05;
-
+      if (this.reducedMotion && !this.scrubActive) {
+        // Accessible prefers-reduced-motion: short gentle crossfade, zero flash/shake/refraction
+        this.reducedFadeT = Math.min(1, this.reducedFadeT + dt / 0.45);
+        const fade = this.reducedFadeT * this.reducedFadeT * (3 - 2 * this.reducedFadeT);
+        this.brainGroup.visible = fade < 0.98;
+        this.ignitionSystem.group.visible = false;
+        if (this.accretionDisk) this.accretionDisk.material.uniforms.uOpacity.value = 1 - fade;
+        if (this.photonRing) this.photonRing.material.uniforms.uOpacity.value = 1 - fade;
+        for (const r of this.jarvisRings) r.material.uniforms.uOpacity.value = 1 - fade;
         for (const n of this.nodes) {
           const bp = this.brainPosMap.get(n.key) || n.targetPos;
-          const dir = bp.clone().normalize();
-          if (dir.lengthSq() < 0.01) dir.set(1, 0, 0);
-          n.pos.lerpVectors(bp, n.targetPos, settleEase).addScaledVector(dir, burstArc * 28.0);
+          n.pos.lerpVectors(bp, n.layouts[this.layoutMode], fade);
         }
-
-        this.bloomPass.strength = 0.42 + Math.max(0, (1 - bt * 1.65) * 0.72);
-
-        if (bt >= 1) {
+        this.ignitionPass.uniforms.uLensStrength.value = 0.08 * (1 - fade);
+        this.ignitionPass.uniforms.uRefractStrength.value = 0;
+        this.ignitionPass.uniforms.uChromaAmount.value = 0;
+        this.ignitionPass.uniforms.uFlashAmount.value = 0;
+        this.ignitionPass.uniforms.uDimAmount.value = 0;
+        this.coreLight.intensity = 14;
+        if (fade >= 1) {
           this.introState = 'done';
           this.brainGroup.visible = false;
-          if (this.blackHoleCore) this.blackHoleCore.visible = true;
-          this.shockwaveRing.material.opacity = 0;
-          this.bloomPass.strength = 0.42;
+          this.callbacks.onIntroComplete?.();
+        }
+      } else {
+        // Live or scrubbed volumetric GPGPU ignition timeline (0.00 -> 2.40 s)
+        if (!this.scrubActive) {
+          this.explodeTime = Math.min(IGNITION_DURATION, this.explodeTime + dt);
+        } else {
+          this.explodeTime = this.scrubTime;
+        }
+        const t = this.explodeTime;
+        const aspect = Math.max(this.container.clientWidth, 1) / Math.max(this.container.clientHeight, 1);
+        const st = this.ignitionSystem.advanceTo(t, this.camera, aspect);
+
+        // Update black hole & rings smoothly during Implosion/Hold; vanish strictly after detonation
+        this.brainGroup.visible = t < 0.55;
+        this.brainGroup.scale.setScalar(1);
+        if (this.blackHoleCore) {
+          this.blackHoleCore.visible = st.coreScale > 0.02;
+          this.blackHoleCore.scale.setScalar(Math.max(0.01, st.coreScale));
+        }
+        if (this.photonRing) {
+          this.photonRing.visible = st.diskOpacity > 0.01;
+          this.photonRing.quaternion.copy(this.camera.quaternion);
+          this.photonRing.scale.setScalar(Math.max(0.1, st.coreScale));
+          this.photonRing.material.uniforms.uTime.value = this.elapsed;
+          this.photonRing.material.uniforms.uOpacity.value = st.diskOpacity;
+          this.photonRing.material.uniforms.uCharge.value = st.diskCharge;
+        }
+        if (this.accretionDisk) {
+          this.accretionDisk.visible = st.diskOpacity > 0.01;
+          this.accretionDisk.scale.setScalar(Math.max(0.18, 0.35 + st.coreScale * 0.65));
+          this.accretionDisk.material.uniforms.uTime.value = this.elapsed;
+          this.accretionDisk.material.uniforms.uOpacity.value = st.diskOpacity;
+          this.accretionDisk.material.uniforms.uCharge.value = st.diskCharge;
+          this.accretionDisk.material.uniforms.uSpinSpeed.value = st.diskSpinSpeed;
+          this.accretionDisk.material.uniforms.uCameraPos.value.copy(this.camera.position);
+        }
+        for (const r of this.jarvisRings) {
+          r.visible = st.ringIntactOpacity > 0.01;
+          r.material.uniforms.uTime.value = this.elapsed;
+          r.material.uniforms.uOpacity.value = st.ringIntactOpacity;
+          r.material.uniforms.uCharge.value = st.diskCharge;
+          r.rotation.z += dt * (r.material.uniforms.uSpeed.value as number) * (1 + st.diskSpinSpeed * 2.2);
+        }
+
+        // Sync final node anchors so splats fade in seamlessly at exact settled coords (zero pop)
+        for (const n of this.nodes) {
+          n.pos.copy(n.layouts[this.layoutMode]);
+        }
+
+        // Post-processing uniforms
+        this.tempVec.set(0, 0, 0).project(this.camera);
+        this.ignitionPass.uniforms.uTime.value = t;
+        this.ignitionPass.uniforms.uBlackHoleUv.value.set(this.tempVec.x * 0.5 + 0.5, this.tempVec.y * 0.5 + 0.5);
+        this.ignitionPass.uniforms.uLensStrength.value = st.lensStrength;
+        this.ignitionPass.uniforms.uLensRadius.value = st.lensRadius;
+        this.ignitionPass.uniforms.uRefractStrength.value = st.refractStrength;
+        this.ignitionPass.uniforms.uChromaAmount.value = st.chromaAmount;
+        this.ignitionPass.uniforms.uFlashAmount.value = st.flashAmount;
+        this.ignitionPass.uniforms.uDimAmount.value = st.dimAmount;
+
+        this.coreLight.intensity = st.coreLightIntensity;
+        this.bloomPass.strength = 0.27 + st.bloomBoost;
+
+        // Trauma shake & brief FOV punch
+        this.camera.fov = this.baseFov + st.fovOffset;
+        this.camera.updateProjectionMatrix();
+        activeShakeOffset = st.shakeOffset;
+        activeShakeRoll = st.shakeRoll;
+
+        // Store handoff weight on material loop via this.explodeTime
+        (this.ambientPoints.material as THREE.PointsMaterial).opacity = 0.30 + st.handoffWeight * 0.32;
+        this.callbacks.onIgnitionTick?.(t, getIgnitionPhase(t).label);
+
+        if (!this.scrubActive && t >= IGNITION_DURATION) {
+          this.introState = 'done';
+          this.brainGroup.visible = false;
+          this.ignitionSystem.group.visible = false;
+          this.ignitionPass.uniforms.uLensStrength.value = 0;
+          this.ignitionPass.uniforms.uRefractStrength.value = 0;
+          this.ignitionPass.uniforms.uChromaAmount.value = 0;
+          this.ignitionPass.uniforms.uFlashAmount.value = 0;
+          this.ignitionPass.uniforms.uDimAmount.value = 0;
+          this.coreLight.intensity = 10;
+          this.bloomPass.strength = 0.27;
+          this.camera.fov = this.baseFov;
+          this.camera.updateProjectionMatrix();
           this.callbacks.onIntroComplete?.();
         }
       }
     } else if (this.layoutLerpT < 1) {
+      this.ignitionPass.uniforms.uLensStrength.value = 0;
+      this.ignitionPass.uniforms.uRefractStrength.value = 0;
+      this.ignitionPass.uniforms.uChromaAmount.value = 0;
+      this.ignitionPass.uniforms.uFlashAmount.value = 0;
+      this.ignitionPass.uniforms.uDimAmount.value = 0;
+      (this.ambientPoints.material as THREE.PointsMaterial).opacity = 0.56;
       this.layoutLerpT = Math.min(1, this.layoutLerpT + (this.reducedMotion ? 1 : dt * 1.15));
       const e = 1 - Math.pow(1 - this.layoutLerpT, 3);
       for (const n of this.nodes) {
         n.pos.lerpVectors(n.startPos, n.targetPos, e);
       }
+    } else {
+      this.ignitionPass.uniforms.uLensStrength.value = 0;
+      this.ignitionPass.uniforms.uRefractStrength.value = 0;
+      this.ignitionPass.uniforms.uChromaAmount.value = 0;
+      this.ignitionPass.uniforms.uFlashAmount.value = 0;
+      this.ignitionPass.uniforms.uDimAmount.value = 0;
+      (this.ambientPoints.material as THREE.PointsMaterial).opacity = 0.56;
     }
 
     // Gentle idle orbital drift when unfocused or during brain intro
@@ -2389,7 +2628,7 @@ export class SplatScene {
       this.focusSphere.position.copy(anchorNode.pos);
       this.focusSphere.rotation.y += dt * 0.04;
       this.focusSphere.scale.setScalar(this.focusSphereRadius);
-      this.focusSphere.material.opacity = 0.075 + Math.sin(this.elapsed * 1.4) * 0.015;
+      this.focusSphere.material.opacity = 0.045 + Math.sin(this.elapsed * 1.4) * 0.01;
 
       const kArr = this.kNeighborLinePosAttr.array as Float32Array;
       let seg = 0;
@@ -2656,26 +2895,30 @@ export class SplatScene {
           offArr[i * 3 + 2] = node.pos.z + m.localOffset.z;
         }
 
-        // Cross-fade splats out cleanly as billboarded covers materialize, and hush tightly during brain intro so brain wireframe stays razor-sharp
+        // Cross-fade splats out cleanly as covers materialize, and blend seamlessly from ignition particles (zero pop!)
         const splatFade = 1 - smoothstep(0.12, 0.72, node.coverAlpha);
-        const introQuiet = this.introState === 'brain' ? 0.1 : 1.0;
+        const introQuiet = this.introState === 'brain'
+          ? 0.055
+          : this.introState === 'exploding'
+            ? (this.reducedMotion && !this.scrubActive ? smoothstep(0.0, 1.0, this.reducedFadeT) : smoothstep(2.04, IGNITION_DURATION, this.explodeTime))
+            : 1.0;
         const baseAlpha = m.isHalo
           ? m.isStack
-            ? 0.14
+            ? 0.11
             : node.isUnread
-              ? 0.07
-              : 0.14
+              ? 0.055
+              : 0.105
           : m.isStack
-            ? 0.28
+            ? 0.25
             : node.isUnread
-              ? 0.22
+              ? 0.19
               : node.isMystery
-                ? 0.48
+                ? 0.42
                 : anchorNode
-                  ? 0.30
-                  : 0.42;
-        alphaArr[i] = baseAlpha * splatFade * node.currentDim * introQuiet * (isHovered ? 1.28 : 1.0);
-        sizeArr[i] = m.baseSize * (isHovered ? 1.22 : 1.0) * (1 - node.coverAlpha * 0.35) * (this.introState === 'brain' ? 0.55 : 1.0);
+                  ? 0.26
+                  : 0.36;
+        alphaArr[i] = baseAlpha * splatFade * node.currentDim * introQuiet * (isHovered ? 1.25 : 1.0);
+        sizeArr[i] = m.baseSize * (isHovered ? 1.22 : 1.0) * (1 - node.coverAlpha * 0.35) * (this.introState === 'brain' ? 0.48 : 1.0);
       }
 
       this.splatOffsetAttr.needsUpdate = true;
@@ -2695,8 +2938,15 @@ export class SplatScene {
         dArr[i * 3 + 2] = n.pos.z;
         const hideForCover = 1 - smoothstep(0.05, 0.42, n.coverAlpha);
         const isHero = i === heroIndex;
-        aArr[i] = isHero ? 0 : hideForCover * n.currentDim * (this.introState === 'brain' ? 0.42 : n.isUnread ? 0.65 : 0.96);
-        sArr[i] = (this.introState === 'brain' ? 1.35 : n.kind === 'stack' ? 3.8 : n.isMystery ? 3.2 : 2.6) * (this.hoveredNodeIndex === i ? 1.35 : 1.0);
+        const dotIntroMult = this.introState === 'brain'
+          ? 0.22
+          : this.introState === 'exploding'
+            ? (this.reducedMotion && !this.scrubActive ? this.reducedFadeT : smoothstep(2.04, IGNITION_DURATION, this.explodeTime))
+            : n.isUnread
+              ? 0.60
+              : 0.92;
+        aArr[i] = isHero ? 0 : hideForCover * n.currentDim * dotIntroMult;
+        sArr[i] = (this.introState === 'brain' ? 1.15 : n.kind === 'stack' ? 3.6 : n.isMystery ? 3.0 : 2.4) * (this.hoveredNodeIndex === i ? 1.35 : 1.0);
       }
       this.anchorDotPosAttr.needsUpdate = true;
       this.anchorDotAlphaAttr.needsUpdate = true;
@@ -2722,16 +2972,15 @@ export class SplatScene {
         pArr[vIdx + 5] = nb.pos.z;
 
         const dim = Math.min(na.currentDim, nb.currentDim);
-        // Hide wireframe constellation net completely during the black hole intro so it stays spotless!
+        // Hide wireframe net during intro & explosion; keep subtly dimmed after ignition for readability
         let alpha = 0;
         if (this.introState === 'brain') {
           alpha = 0;
         } else if (this.introState === 'exploding') {
-          const bt = Math.max(0, Math.min(1, (this.explodeTime - 0.34) / 2.1));
-          alpha = smoothstep(0.42, 0.95, bt) * 0.42 * dim;
+          alpha = (this.reducedMotion && !this.scrubActive ? smoothstep(0.4, 1.0, this.reducedFadeT) : smoothstep(2.08, IGNITION_DURATION, this.explodeTime)) * 0.19 * dim;
           this.tempColor.copy(this.slateEdgeColor);
         } else {
-          alpha = (anchorNode ? 0.18 : 0.42) * dim;
+          alpha = (anchorNode ? 0.085 : 0.19) * dim;
           this.tempColor.copy(this.slateEdgeColor);
         }
 
@@ -2742,7 +2991,7 @@ export class SplatScene {
           const glow = 1 - smoothstep(rInner * 0.4, rOuter * 1.15, near);
           if (glow > 0.01) {
             this.tempColor.lerp(this.brassColor, glow * 0.85);
-            alpha = (0.18 + glow * 0.52) * dim;
+            alpha = (0.085 + glow * 0.28) * dim;
           }
         }
 
@@ -2767,7 +3016,19 @@ export class SplatScene {
     this.grainPass.uniforms.uTime.value = this.elapsed;
     this.updateBackgroundCosmicEvents(dt);
 
-    this.composer.render();
+    // Apply non-destructive trauma shake + roll around the live OrbitControls pose
+    if (activeShakeOffset && (activeShakeOffset.lengthSq() > 0.00001 || Math.abs(activeShakeRoll) > 0.00001)) {
+      const savedPos = this.camera.position.clone();
+      const savedQuat = this.camera.quaternion.clone();
+      this.camera.position.addScaledVector(this.camRight, activeShakeOffset.x);
+      this.camera.position.addScaledVector(this.camUp, activeShakeOffset.y);
+      this.camera.rotateZ(activeShakeRoll);
+      this.composer.render();
+      this.camera.position.copy(savedPos);
+      this.camera.quaternion.copy(savedQuat);
+    } else {
+      this.composer.render();
+    }
   };
 
   public destroy() {
@@ -2798,6 +3059,10 @@ export class SplatScene {
       this.blackHoleCore.geometry.dispose();
       this.blackHoleCore.material.dispose();
     }
+    if (this.photonRing) {
+      this.photonRing.geometry.dispose();
+      this.photonRing.material.dispose();
+    }
     if (this.accretionDisk) {
       this.accretionDisk.geometry.dispose();
       this.accretionDisk.material.dispose();
@@ -2806,18 +3071,23 @@ export class SplatScene {
       r.geometry.dispose();
       r.material.dispose();
     }
+    for (const h of this.jarvisHitRings) {
+      h.mesh.geometry.dispose();
+      h.mesh.material.dispose();
+    }
+    this.ignitionSystem.dispose();
+    this.envMap.dispose();
     this.focusSphere.geometry.dispose();
     this.focusSphere.material.dispose();
     this.kNeighborLines.geometry.dispose();
     this.kNeighborLines.material.dispose();
-    this.shockwaveRing.geometry.dispose();
-    this.shockwaveRing.material.dispose();
     this.composer.dispose();
     this.paperPbrMaps.bumpMap.dispose();
     this.paperPbrMaps.roughnessMap.dispose();
     this.asteroidPbrMaps.map.dispose();
-    this.asteroidPbrMaps.bumpMap.dispose();
+    this.asteroidPbrMaps.normalMap.dispose();
     this.asteroidPbrMaps.roughnessMap.dispose();
+    this.asteroidPbrMaps.aoMap.dispose();
     for (const ast of this.asteroids) {
       ast.mesh.geometry.dispose();
       (ast.mesh.material as THREE.Material).dispose();

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookPlus, Check, FileJson, ImageDown, Layers, Loader2, Orbit, RotateCcw, Search, Sparkles, X } from 'lucide-react';
+import { BookPlus, Check, FileJson, ImageDown, Layers, Loader2, Orbit, RotateCcw, Search, X } from 'lucide-react';
 import type { Book, BulkStack, HoverTarget, LayoutMode, LibraryPayload, SelectedEntity } from './types';
 import { fetchLibrary, streamMissingCovers, updateBook } from './lib/api';
 import { SplatScene } from './scene/SplatScene';
@@ -72,6 +72,7 @@ export default function App() {
       onHover: (target) => setHoverTarget(target),
       onFocusChange: (info) => setFocusInfo(info),
       onSelect: (entity) => setSelected(entity),
+      onLayoutChange: (mode) => setLayoutMode(mode),
       onIntroStart: () => {
         setIntroExploding(true);
       },
@@ -114,6 +115,13 @@ export default function App() {
 
   useEffect(() => {
     sceneRef.current?.setSelectedEntity(selected);
+    const panel = document.querySelector('.inspector-panel') as HTMLElement | null;
+    if (panel) {
+      const rect = panel.getBoundingClientRect();
+      sceneRef.current?.setInspectorWidth(rect.width + Math.max(0, window.innerWidth - rect.right));
+    } else {
+      sceneRef.current?.setInspectorWidth(370);
+    }
   }, [selected]);
 
   // Skip intro immediately if ?skipIntro=1 is present in URL
@@ -130,11 +138,18 @@ export default function App() {
     }
   }, [library?.shelf?.name]);
 
-  // Trigger explosion with Enter/Space during intro; Esc/Search shortcuts afterwards
+  // Any key during ignition skips to settled state; Enter/Space triggers ignition; Esc/Search afterwards
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (authorModalOpen || jsonModalOpen || instanceModalOpen) return;
+      if (introExploding) {
+        e.preventDefault();
+        sceneRef.current?.skipIgnition();
+        return;
+      }
       if (introActive && !introExploding && (e.key === 'Enter' || e.key === ' ')) {
+        // Don't hijack Enter/Space when focused on one of the layout buttons
+        if ((e.target as HTMLElement | null)?.closest('.hero-ring-btn')) return;
         e.preventDefault();
         setIntroExploding(true);
         sceneRef.current?.explodeIntro();
@@ -320,39 +335,70 @@ export default function App() {
     <main className="app-shell">
       <div ref={containerRef} className="splat-canvas" aria-label="Interactive 3D book cover Gaussian splat cloud" />
 
-      {/* J.A.R.V.I.S. Singularity Black Hole Intro Overlay */}
+      {/* Centered Black Hole Hero Intro Overlay */}
       {introActive && (
-        <section className={`brain-intro-overlay ${introExploding ? 'is-exploding' : ''}`} aria-label="Welcome intro">
-          <div className="brain-intro-kicker">
-            <Sparkles size={12} />
-            EVENT HORIZON · {library.stats.readCount} MEMORIES
-            {library.stats.stackMax > 0 ? ` · ~${library.stats.stackMin}–${library.stats.stackMax} STACK` : ''}
+        <section className={`hero-intro-overlay ${introExploding ? 'is-exploding' : ''}`} aria-label="Welcome intro">
+          {/* Brand anchored bottom-left */}
+          <div className="hero-brand-corner">
+            <h1 className="hero-brand-title">
+              <span className="brand-dot" aria-hidden="true" />
+              {library.shelf?.name || 'SplatShelf'}
+            </h1>
+            <div className="hero-brand-meta">
+              {library.stats.readCount} memories
+              {library.stats.stackMax > 0 ? ` · ~${library.stats.stackMin}–${library.stats.stackMax} stack` : ''}
+            </div>
           </div>
-          <h1 className="brain-intro-title">{library.shelf?.name || 'SplatShelf'}</h1>
-          <div className="brain-intro-actions">
-            <button
-              type="button"
-              className="brain-enter-btn"
-              disabled={introExploding}
-              onClick={() => {
-                setIntroExploding(true);
-                sceneRef.current?.explodeIntro();
-              }}
-            >
-              <Orbit size={16} />
-              {introExploding ? 'Igniting galaxy…' : 'Ignite Galaxy'}
-            </button>
-            <button
-              type="button"
-              className="brain-skip-btn"
-              onClick={() => {
-                setIntroExploding(false);
-                setIntroActive(false);
-                sceneRef.current?.setSkipIntro(true);
-              }}
-            >
-              Skip intro
-            </button>
+
+          {/* Primary CTA + ring-synced layout buttons centered below the black hole */}
+          <div className="hero-ignite-stack">
+            <div className="hero-ring-selector" role="group" aria-label="Choose galaxy layout ring">
+              {([
+                { mode: 'chaos' as LayoutMode, label: 'Chaos', swatch: '#28E2FF' },
+                { mode: 'clustered' as LayoutMode, label: 'Clustered', swatch: '#F2B95A' },
+                { mode: 'chromatic' as LayoutMode, label: 'Chromatic', swatch: '#4B8BFF' },
+              ]).map((item) => {
+                const active = layoutMode === item.mode;
+                return (
+                  <button
+                    key={item.mode}
+                    type="button"
+                    aria-pressed={active}
+                    className={`hero-ring-btn ${active ? 'is-selected' : ''}`}
+                    onClick={() => setLayoutMode(item.mode)}
+                  >
+                    <span className="hero-ring-dot" style={{ background: item.swatch, boxShadow: active ? `0 0 10px ${item.swatch}` : 'none' }} aria-hidden="true" />
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="brain-intro-actions">
+              <button
+                type="button"
+                className="brain-enter-btn"
+                disabled={introExploding}
+                onClick={() => {
+                  setIntroExploding(true);
+                  sceneRef.current?.explodeIntro();
+                }}
+              >
+                <Orbit size={16} />
+                {introExploding ? 'Igniting galaxy…' : 'Ignite galaxy'}
+              </button>
+              <button
+                type="button"
+                className="brain-skip-btn"
+                onClick={() => {
+                  setIntroExploding(false);
+                  setIntroActive(false);
+                  sceneRef.current?.setSkipIntro(true);
+                }}
+              >
+                Skip intro
+              </button>
+            </div>
           </div>
         </section>
       )}
