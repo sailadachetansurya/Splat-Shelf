@@ -1,0 +1,706 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BookPlus, Brain, Check, FileJson, ImageDown, Layers, Loader2, RotateCcw, Search, Sparkles, X } from 'lucide-react';
+import type { Book, BulkStack, HoverTarget, LayoutMode, LibraryPayload, SelectedEntity } from './types';
+import { fetchLibrary, streamMissingCovers, updateBook } from './lib/api';
+import { SplatScene } from './scene/SplatScene';
+import { InspectorPanel } from './components/InspectorPanel';
+import { AuthorModal } from './components/AuthorModal';
+import { JsonModal } from './components/JsonModal';
+import { InstanceModal } from './components/InstanceModal';
+
+export default function App() {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const sceneRef = useRef<SplatScene | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const [library, setLibrary] = useState<LibraryPayload | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [layoutMode, setLayoutMode] = useState<LayoutMode>('clustered');
+  const [focusRadius, setFocusRadius] = useState(11.5);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+
+  const [hoverTarget, setHoverTarget] = useState<HoverTarget | null>(null);
+  const [focusInfo, setFocusInfo] = useState<{ kind: 'book' | 'stack'; id: string; nearbyCount: number } | null>(null);
+  const [selected, setSelected] = useState<SelectedEntity>(null);
+
+  const [authorModalOpen, setAuthorModalOpen] = useState(false);
+  const [jsonModalOpen, setJsonModalOpen] = useState(false);
+  const [instanceModalOpen, setInstanceModalOpen] = useState(false);
+  const [introActive, setIntroActive] = useState(() => !new URLSearchParams(window.location.search).has('skipIntro'));
+  const [introExploding, setIntroExploding] = useState(false);
+  const [fetchingCovers, setFetchingCovers] = useState(false);
+  const [fetchProgress, setFetchProgress] = useState<{
+    index: number;
+    total: number;
+    title: string;
+    fetched: number;
+    missed: number;
+  } | null>(null);
+  const stopFetchRef = useRef<(() => void) | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 3200);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  const reloadLibrary = useCallback(async () => {
+    try {
+      const data = await fetchLibrary();
+      setLibrary(data);
+      setLoadError(null);
+    } catch (err) {
+      setLoadError((err as Error).message);
+    }
+  }, []);
+
+  useEffect(() => {
+    reloadLibrary();
+  }, [reloadLibrary]);
+
+  // Mount Three.js SplatScene once container is ready
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || sceneRef.current) return;
+    const scene = new SplatScene(el, {
+      onHover: (target) => setHoverTarget(target),
+      onFocusChange: (info) => setFocusInfo(info),
+      onSelect: (entity) => setSelected(entity),
+      onIntroComplete: () => {
+        setIntroActive(false);
+        setIntroExploding(false);
+      },
+      onPaletteExtracted: (bookId, palette) => {
+        updateBook(bookId, { palette }).catch(() => {});
+        setLibrary((prev) =>
+          prev
+            ? {
+                ...prev,
+                books: prev.books.map((b) => (b.id === bookId ? { ...b, palette } : b)),
+              }
+            : prev
+        );
+      },
+    });
+    sceneRef.current = scene;
+    return () => {
+      scene.destroy();
+      sceneRef.current = null;
+    };
+  }, [library !== null]);
+
+  // Sync data into scene
+  useEffect(() => {
+    if (!sceneRef.current || !library) return;
+    sceneRef.current.setData(library.books, library.bulkStacks);
+  }, [library]);
+
+  useEffect(() => {
+    sceneRef.current?.setLayoutMode(layoutMode);
+  }, [layoutMode]);
+
+  useEffect(() => {
+    sceneRef.current?.setFocusRadius(focusRadius);
+  }, [focusRadius]);
+
+  useEffect(() => {
+    sceneRef.current?.setSelectedEntity(selected);
+  }, [selected]);
+
+  // Skip intro immediately if ?skipIntro=1 is present in URL
+  useEffect(() => {
+    if (!introActive && sceneRef.current) {
+      sceneRef.current.setSkipIntro(true);
+    }
+  }, [library !== null]);
+
+  // Dynamic document title from active shelf instance
+  useEffect(() => {
+    if (library?.shelf?.name) {
+      document.title = `${library.shelf.name} — 3D Reading Nebula`;
+    }
+  }, [library?.shelf?.name]);
+
+  // Trigger explosion with Enter/Space during intro; Esc/Search shortcuts afterwards
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (authorModalOpen || jsonModalOpen || instanceModalOpen) return;
+      if (introActive && !introExploding && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        setIntroExploding(true);
+        sceneRef.current?.explodeIntro();
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (selected) setSelected(null);
+        else if (focusInfo) sceneRef.current?.resetView();
+        else if (searchQuery) setSearchQuery('');
+      } else if (!introActive && e.key === '/' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [authorModalOpen, jsonModalOpen, instanceModalOpen, introActive, introExploding, selected, focusInfo, searchQuery]);
+
+  // Forgiving fuzzy token search across titles, authors, series, tags, and memory clues
+  const searchMatches = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q || !library) return null;
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const items: Array<{ key: string; kind: 'book' | 'stack'; id: string; title: string; subtitle: string; color: string }> = [];
+
+    for (const b of library.books) {
+      const hay = `${b.title} ${b.author} ${b.series || ''} ${b.tags.join(' ')} ${b.memoryNote} ${b.status}`.toLowerCase();
+      if (tokens.every((t) => hay.includes(t))) {
+        items.push({
+          key: `book:${b.id}`,
+          kind: 'book',
+          id: b.id,
+          title: b.title,
+          subtitle: b.series ? `${b.author} · ${b.series}` : b.author,
+          color: b.palette[0] || '#D4A359',
+        });
+      }
+    }
+    for (const s of library.bulkStacks) {
+      const hay = `${s.name} ${s.author} ${s.note} stack footnote`.toLowerCase();
+      if (tokens.every((t) => hay.includes(t))) {
+        items.push({
+          key: `stack:${s.id}`,
+          kind: 'stack',
+          id: s.id,
+          title: s.name,
+          subtitle: `~${s.approxMin}–${s.approxMax} read · ${s.author || 'Footnote stack'}`,
+          color: s.palette[0] || '#D4A359',
+        });
+      }
+    }
+    return items;
+  }, [searchQuery, library]);
+
+  useEffect(() => {
+    if (!sceneRef.current) return;
+    if (!searchMatches) sceneRef.current.setSearchMatches(null);
+    else sceneRef.current.setSearchMatches(new Set(searchMatches.map((m) => m.key)));
+  }, [searchMatches]);
+
+  const selectedBook: Book | null = useMemo(() => {
+    if (!library || selected?.kind !== 'book') return null;
+    return library.books.find((b) => b.id === selected.id) || null;
+  }, [library, selected]);
+
+  const selectedStack: BulkStack | null = useMemo(() => {
+    if (!library || selected?.kind !== 'stack') return null;
+    return library.bulkStacks.find((s) => s.id === selected.id) || null;
+  }, [library, selected]);
+
+  const focusedLabel = useMemo(() => {
+    if (!library || !focusInfo) return null;
+    if (focusInfo.kind === 'book') return library.books.find((b) => b.id === focusInfo.id)?.title || null;
+    return library.bulkStacks.find((s) => s.id === focusInfo.id)?.name || null;
+  }, [library, focusInfo]);
+
+  const handleFetchMissing = () => {
+    if (fetchingCovers) return;
+    setFetchingCovers(true);
+    setFetchProgress({ index: 0, total: 15, title: 'Starting cover sweep…', fetched: 0, missed: 0 });
+    stopFetchRef.current = streamMissingCovers(15, (ev) => {
+      if (ev.type === 'start') {
+        if ((ev.total ?? 0) === 0) {
+          setFetchingCovers(false);
+          setFetchProgress(null);
+          showToast('Every book already has a cached cover.');
+          return;
+        }
+        setFetchProgress({
+          index: 0,
+          total: ev.total ?? 15,
+          title: 'Querying Open Library…',
+          fetched: 0,
+          missed: 0,
+        });
+      } else if (ev.type === 'checking') {
+        setFetchProgress({
+          index: ev.index ?? 0,
+          total: ev.total ?? 15,
+          title: ev.title || 'Checking book…',
+          fetched: ev.fetched ?? 0,
+          missed: ev.missed ?? 0,
+        });
+      } else if (ev.type === 'result') {
+        setFetchProgress({
+          index: ev.index ?? 0,
+          total: ev.total ?? 15,
+          title: ev.title || '',
+          fetched: ev.fetched ?? 0,
+          missed: ev.missed ?? 0,
+        });
+        // Live-update each cover straight into the 3D nebula & dissolve it into stardust!
+        if (ev.found && ev.book) {
+          const updatedBook = ev.book;
+          setLibrary((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  books: prev.books.map((b) => (b.id === updatedBook.id ? updatedBook : b)),
+                  stats: { ...prev.stats, withCovers: prev.stats.withCovers + 1 },
+                }
+              : prev
+          );
+          setTimeout(() => sceneRef.current?.triggerCoverDissolve(updatedBook.id), 180);
+        }
+      } else if (ev.type === 'done' || ev.type === 'aborted') {
+        setFetchingCovers(false);
+        setFetchProgress(null);
+        stopFetchRef.current = null;
+        if (ev.stats) {
+          setLibrary((prev) => (prev ? { ...prev, stats: ev.stats! } : prev));
+        }
+        showToast(
+          ev.type === 'aborted'
+            ? `Stopped: cached ${ev.fetched ?? 0} cover${ev.fetched === 1 ? '' : 's'}.`
+            : `Cached ${ev.fetched ?? 0} of ${ev.attempted ?? ev.total ?? 0} covers (${ev.missed ?? 0} not found).`
+        );
+      } else if (ev.type === 'error') {
+        setFetchingCovers(false);
+        setFetchProgress(null);
+        stopFetchRef.current = null;
+        showToast(`Cover fetch failed: ${ev.error || 'Unknown error'}`);
+      }
+    });
+  };
+
+  const handleCancelFetch = () => {
+    stopFetchRef.current?.();
+    stopFetchRef.current = null;
+    setFetchingCovers(false);
+    setFetchProgress(null);
+    showToast('Cancelled cover fetch.');
+    reloadLibrary();
+  };
+
+  useEffect(() => () => stopFetchRef.current?.(), []);
+
+  if (loadError && !library) {
+    return (
+      <div className="loading-screen">
+        <div>Could not reach SplatShelf API: {loadError}</div>
+        <button type="button" className="action-btn primary" onClick={reloadLibrary}>
+          Retry
+        </button>
+      </div>
+    );
+  }
+
+  if (!library) {
+    return (
+      <div className="loading-screen">
+        <div style={{ fontFamily: 'var(--font-display)', fontSize: '1.3rem', color: 'var(--parchment)' }}>
+          SplatShelf
+        </div>
+        <div>Materializing reading nebula…</div>
+      </div>
+    );
+  }
+
+  const missingCovers = library.books.filter((b) => !b.coverPath && b.status !== 'mystery').length;
+
+  return (
+    <main className="app-shell">
+      <div ref={containerRef} className="splat-canvas" aria-label="Interactive 3D book cover Gaussian splat cloud" />
+
+      {/* High-Tech Neural Brain Intro Overlay */}
+      {introActive && (
+        <section className={`brain-intro-overlay ${introExploding ? 'is-exploding' : ''}`} aria-label="Welcome intro">
+          <div className="brain-intro-kicker">
+            <Sparkles size={12} />
+            NEURAL READING ARCHIVE · {library.stats.readCount} MEMORIES
+            {library.stats.stackMax > 0 ? ` · ~${library.stats.stackMin}–${library.stats.stackMax} STACK` : ''}
+          </div>
+          <h1 className="brain-intro-title">{library.shelf?.name || 'SplatShelf'}</h1>
+          <div className="brain-intro-actions">
+            <button
+              type="button"
+              className="brain-enter-btn"
+              disabled={introExploding}
+              onClick={() => {
+                setIntroExploding(true);
+                sceneRef.current?.explodeIntro();
+              }}
+            >
+              <Brain size={16} />
+              {introExploding ? 'Expanding nebula…' : 'Enter the Nebula'}
+            </button>
+            <button
+              type="button"
+              className="brain-skip-btn"
+              onClick={() => {
+                setIntroExploding(false);
+                setIntroActive(false);
+                sceneRef.current?.setSkipIntro(true);
+              }}
+            >
+              Skip intro
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Top HUD */}
+      <header className={`hud-top ${introActive ? 'hud-hidden' : ''}`}>
+        <div className="hud-brand" style={{ cursor: 'pointer' }} onClick={() => setInstanceModalOpen(true)} title="Switch or create shelf instance">
+          <h1 className="brand-title">
+            <span className="brand-dot" aria-hidden="true" />
+            {library.shelf?.name || 'SplatShelf'}
+          </h1>
+          <div className="brand-meta">
+            <span>
+              <strong>{library.stats.readCount}</strong> read
+            </span>
+            <span>
+              <strong>{library.stats.unreadCount}</strong> ghosted
+            </span>
+            {library.stats.plannedCount > 0 && (
+              <span style={{ color: '#C4B5FD' }}>
+                <strong>{library.stats.plannedCount}</strong> planned
+              </span>
+            )}
+            <span>
+              <strong>
+                ~{library.stats.stackMin}–{library.stats.stackMax}
+              </strong>{' '}
+              stack
+            </span>
+            {library.stats.withCovers > 0 && (
+              <span>
+                <strong>{library.stats.withCovers}</strong> covers
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="hud-search-wrap">
+          <form
+            className="search-box"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (searchMatches && searchMatches.length > 0) {
+                const top = searchMatches[0];
+                sceneRef.current?.focusEntity(top.kind, top.id, true);
+                setSearchOpen(false);
+              }
+            }}
+          >
+            <Search size={15} />
+            <input
+              ref={searchInputRef}
+              className="search-input"
+              type="search"
+              placeholder="Search titles, authors, or plot clues…"
+              value={searchQuery}
+              onFocus={() => setSearchOpen(true)}
+              onBlur={() => setTimeout(() => setSearchOpen(false), 160)}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setSearchOpen(true);
+              }}
+              aria-label="Search library"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                className="search-clear"
+                aria-label="Clear search"
+                onClick={() => setSearchQuery('')}
+              >
+                <X size={14} />
+              </button>
+            )}
+          </form>
+
+          {searchOpen && searchMatches && (
+            <div className="search-results" role="listbox" aria-label="Search matches">
+              {searchMatches.length === 0 ? (
+                <div className="search-empty">No matching books or memory clues.</div>
+              ) : (
+                searchMatches.slice(0, 12).map((m) => (
+                  <button
+                    key={m.key}
+                    type="button"
+                    className="search-result-btn"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      sceneRef.current?.focusEntity(m.kind, m.id, true);
+                      setSelected({ kind: m.kind, id: m.id });
+                      setSearchOpen(false);
+                    }}
+                  >
+                    <span className="result-swatch" style={{ background: m.color }} />
+                    <span className="result-text">
+                      <span className="result-title">{m.title}</span>
+                      <span className="result-sub">{m.subtitle}</span>
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      </header>
+
+      {/* Active Focus Pill */}
+      {focusInfo && focusedLabel && (
+        <div className="hud-focus-pill">
+          <span>
+            Focused: <strong>{focusedLabel}</strong> ·{' '}
+            <span className="mono">{focusInfo.nearbyCount} revealed</span>
+          </span>
+          <button
+            type="button"
+            title="Reset view (Esc)"
+            onClick={() => {
+              setSelected(null);
+              setSearchQuery('');
+              sceneRef.current?.resetView();
+            }}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      {/* Bottom Floating Controls */}
+      <div className={`hud-bottom ${introActive ? 'hud-hidden' : ''}`}>
+        <div className="hud-bottom-left">
+          <div className="control-group" role="group" aria-label="3D layout mode">
+            {(['chaos', 'clustered', 'chromatic'] as LayoutMode[]).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                className={`seg-btn ${layoutMode === mode ? 'active' : ''}`}
+                onClick={() => setLayoutMode(mode)}
+              >
+                {mode === 'chaos' ? 'Chaos' : mode === 'clustered' ? 'Clustered' : 'Chromatic'}
+              </button>
+            ))}
+          </div>
+
+          <label className="radius-control" title="Covers reveal radius">
+            <span>R</span>
+            <input
+              type="range"
+              min={7}
+              max={24}
+              step={0.5}
+              value={focusRadius}
+              onChange={(e) => setFocusRadius(Number(e.target.value))}
+            />
+            <span>{focusRadius.toFixed(0)}</span>
+          </label>
+        </div>
+
+        <div className="hud-bottom-right">
+          {missingCovers > 0 && (
+            <button
+              type="button"
+              className={`action-btn ${fetchingCovers ? 'is-busy' : ''}`}
+              onClick={handleFetchMissing}
+              disabled={fetchingCovers}
+              title={`Download next batch of up to 15 missing covers (${missingCovers} remaining)`}
+            >
+              {fetchingCovers ? <Loader2 size={14} className="spin" /> : <ImageDown size={14} />}{' '}
+              {fetchingCovers && fetchProgress
+                ? `Fetching ${fetchProgress.index}/${fetchProgress.total}`
+                : `Fetch covers`}
+            </button>
+          )}
+          <button type="button" className="action-btn" onClick={() => setAuthorModalOpen(true)}>
+            <BookPlus size={14} /> Add / Author
+          </button>
+          <button type="button" className="action-btn" onClick={() => setJsonModalOpen(true)}>
+            <FileJson size={14} /> JSON
+          </button>
+          <button
+            type="button"
+            className="action-btn"
+            onClick={() => setInstanceModalOpen(true)}
+            title="Switch, clone, or create a new shelf instance"
+          >
+            <Layers size={14} /> Shelf
+          </button>
+          <button
+            type="button"
+            className="action-btn"
+            onClick={() => {
+              setSelected(null);
+              setSearchQuery('');
+              setIntroExploding(false);
+              setIntroActive(true);
+              sceneRef.current?.replayIntro();
+            }}
+            title="Replay neural brain intro"
+            aria-label="Replay neural brain intro"
+          >
+            <Brain size={14} />
+          </button>
+          <button
+            type="button"
+            className="action-btn"
+            onClick={() => {
+              setSelected(null);
+              setSearchQuery('');
+              sceneRef.current?.resetView();
+            }}
+            title="Pull back to full nebula (Esc)"
+          >
+            <RotateCcw size={14} /> Reset
+          </button>
+        </div>
+      </div>
+
+      {/* Subtle Hover Tooltip */}
+      {hoverTarget && (
+        <div
+          className="hover-tooltip"
+          style={{
+            left: Math.min(hoverTarget.x + 16, window.innerWidth - 255),
+            top: Math.max(12, hoverTarget.y - 12),
+          }}
+        >
+          <div className="tooltip-bar" style={{ background: hoverTarget.color }} />
+          <div>
+            <div className="tooltip-title">{hoverTarget.title}</div>
+            <div className="tooltip-sub">{hoverTarget.subtitle}</div>
+            {hoverTarget.badge && <span className="tooltip-badge">{hoverTarget.badge}</span>}
+          </div>
+        </div>
+      )}
+
+      {/* Live Cover Fetch Progress HUD */}
+      {fetchProgress && (
+        <div className="fetch-progress-hud" role="status" aria-live="polite">
+          <div className="fetch-progress-top">
+            <span className="fetch-progress-label">
+              <Loader2 size={14} className="spin" />
+              <strong>
+                {fetchProgress.index}/{fetchProgress.total}
+              </strong>
+              <span className="fetch-progress-title">{fetchProgress.title}</span>
+            </span>
+            <span className="fetch-progress-counts">
+              <span className="ok-chip">
+                <Check size={11} /> {fetchProgress.fetched}
+              </span>
+              <span className="miss-chip">{fetchProgress.missed} missed</span>
+              <button type="button" className="search-clear" onClick={handleCancelFetch} aria-label="Cancel cover fetch">
+                <X size={13} />
+              </button>
+            </span>
+          </div>
+          <div className="fetch-progress-track">
+            <div
+              className="fetch-progress-fill"
+              style={{ width: `${Math.min(100, (fetchProgress.index / Math.max(1, fetchProgress.total)) * 100)}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Toast Notification */}
+      {toast && (
+        <div className="toast" role="status" aria-live="polite">
+          {toast}
+        </div>
+      )}
+
+      {/* Non-Modal Right Inspector Drawer */}
+      <InspectorPanel
+        book={selectedBook}
+        stack={selectedStack}
+        allBooks={library.books}
+        onClose={() => setSelected(null)}
+        onBookUpdated={(book, msg) => {
+          const prevBook = library.books.find((b) => b.id === book.id);
+          setLibrary((prev) =>
+            prev ? { ...prev, books: prev.books.map((b) => (b.id === book.id ? book : b)) } : prev
+          );
+          if (prevBook && prevBook.coverPath !== book.coverPath && book.coverPath) {
+            setTimeout(() => sceneRef.current?.triggerCoverDissolve(book.id), 160);
+          }
+          if (msg) showToast(msg);
+          reloadLibrary();
+        }}
+        onBookDeleted={(id) => {
+          setSelected(null);
+          sceneRef.current?.resetView();
+          setLibrary((prev) => (prev ? { ...prev, books: prev.books.filter((b) => b.id !== id) } : prev));
+          showToast('Removed book from shelf.');
+          reloadLibrary();
+        }}
+        onStackUpdated={(stack, msg) => {
+          setLibrary((prev) =>
+            prev
+              ? { ...prev, bulkStacks: prev.bulkStacks.map((s) => (s.id === stack.id ? stack : s)) }
+              : prev
+          );
+          if (msg) showToast(msg);
+          reloadLibrary();
+        }}
+        onStackDeleted={(id) => {
+          setSelected(null);
+          sceneRef.current?.resetView();
+          setLibrary((prev) =>
+            prev ? { ...prev, bulkStacks: prev.bulkStacks.filter((s) => s.id !== id) } : prev
+          );
+          showToast('Removed footnote stack.');
+          reloadLibrary();
+        }}
+        onJumpToBook={(id) => {
+          sceneRef.current?.focusEntity('book', id, true);
+          setSelected({ kind: 'book', id });
+        }}
+      />
+
+      {/* Author Checklist & Manual Add Modal */}
+      <AuthorModal
+        open={authorModalOpen}
+        onClose={() => setAuthorModalOpen(false)}
+        onImported={(added, updated) => {
+          reloadLibrary();
+          showToast(`Saved ${added} new book${added === 1 ? '' : 's'}${updated > 0 ? ` (${updated} updated)` : ''}.`);
+        }}
+      />
+
+      {/* JSON Import / Export Modal */}
+      <JsonModal
+        open={jsonModalOpen}
+        onClose={() => setJsonModalOpen(false)}
+        onImported={(nextLib, summary) => {
+          setLibrary(nextLib);
+          showToast(summary);
+        }}
+      />
+
+      {/* Multi-Instance / Fork Shelf Modal */}
+      <InstanceModal
+        open={instanceModalOpen}
+        onClose={() => setInstanceModalOpen(false)}
+        onSwitched={(shelf) => {
+          setSelected(null);
+          setSearchQuery('');
+          sceneRef.current?.resetView();
+          reloadLibrary();
+          showToast(`Switched to "${shelf.name}"`);
+        }}
+      />
+    </main>
+  );
+}

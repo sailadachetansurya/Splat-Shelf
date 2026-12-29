@@ -1,0 +1,16 @@
+services:
+  splatshelf:
+    build: .
+    ports:
+      - "4173:4173"
+    environment:
+      - INSTANCE_NAME=My Reading Nebula
+      - INSTANCE_TAGLINE=Personal 3D Book Cosmos
+      - SEED_MODE=empty
+      # - GOOGLE_BOOKS_API_KEY=your-key-here
+    volumes:
+      - splatshelf_data:/data
+    restart: unless-stopped
+
+volumes:
+  splatshelf_data:

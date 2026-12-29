@@ -1,0 +1,2396 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import type { Book, BookStatus, BulkStack, HoverTarget, LayoutMode, SelectedEntity } from '../types';
+import { extractPaletteFromImage, hexToHsl } from '../lib/color';
+import { renderProceduralBookCover, renderProceduralStackCover } from '../lib/covers';
+import { STARDUST_COLS, STARDUST_COUNT, STARDUST_ROWS, sampleCoverToStardust } from '../lib/stardust';
+import type { StardustSample } from '../lib/stardust';
+
+function statusToCode(status: BookStatus | undefined): number {
+  switch (status) {
+    case 'reading':
+      return 1;
+    case 'unread':
+      return 2;
+    case 'planned':
+      return 3;
+    case 'mystery':
+      return 4;
+    default:
+      return 0; // read
+  }
+}
+
+interface SceneNode {
+  key: string;
+  kind: 'book' | 'stack';
+  id: string;
+  title: string;
+  subtitle: string;
+  badge?: string;
+  book?: Book;
+  stack?: BulkStack;
+  status: BookStatus | 'stack';
+  palette: string[];
+  isUnread: boolean;
+  isPlanned: boolean;
+  isMystery: boolean;
+  pos: THREE.Vector3;
+  startPos: THREE.Vector3;
+  targetPos: THREE.Vector3;
+  layouts: Record<LayoutMode, THREE.Vector3>;
+  splatStart: number;
+  splatCount: number;
+  stardustSlot: number;
+  stardustSample: StardustSample | null;
+  coverMesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
+  coverShadow: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
+  coverBorder: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
+  coverGroup: THREE.Group;
+  coverAlpha: number;
+  morphProgress: number;
+  bringProgress: number;
+  hoverProgress: number;
+  dissolveTimer: number;
+  spreadOffset: THREE.Vector3;
+  targetSpread: THREE.Vector3;
+  coverLoadedKey: string;
+  targetOpacity: number;
+  currentDim: number;
+  seedHash: number;
+}
+
+interface SplatMeta {
+  nodeIndex: number;
+  localOffset: THREE.Vector3;
+  orbitSpeed: number;
+  orbitRadius: number;
+  baseSize: number;
+  aspect: number;
+  angle: number;
+  color: THREE.Color;
+  isStack: boolean;
+  isHalo: boolean;
+}
+
+export interface SplatSceneCallbacks {
+  onHover: (target: HoverTarget | null) => void;
+  onFocusChange: (focus: { kind: 'book' | 'stack'; id: string; nearbyCount: number } | null) => void;
+  onSelect: (entity: SelectedEntity) => void;
+  onPaletteExtracted: (bookId: string, palette: string[]) => void;
+  onIntroComplete?: () => void;
+}
+
+const SPLAT_VERTEX_SHADER = /* glsl */ `
+  attribute vec3 aOffset;
+  attribute vec3 aColor;
+  attribute float aSize;
+  attribute float aAspect;
+  attribute float aAngle;
+  attribute float aAlpha;
+
+  varying vec2 vUv;
+  varying vec3 vColor;
+  varying float vAlpha;
+  varying float vAspect;
+  varying float vAngle;
+
+  void main() {
+    vUv = uv;
+    vColor = aColor;
+    vAlpha = aAlpha;
+    vAspect = aAspect;
+    vAngle = aAngle;
+
+    vec4 mvCenter = modelViewMatrix * vec4(aOffset, 1.0);
+    // Anisotropic rotated camera-facing billboard quad
+    vec2 centered = (position.xy) * vec2(aAspect, 1.0) * aSize;
+    float cs = cos(aAngle);
+    float sn = sin(aAngle);
+    vec2 rotated = vec2(
+      centered.x * cs - centered.y * sn,
+      centered.x * sn + centered.y * cs
+    );
+    mvCenter.xy += rotated;
+    gl_Position = projectionMatrix * mvCenter;
+  }
+`;
+
+const SPLAT_FRAGMENT_SHADER = /* glsl */ `
+  varying vec2 vUv;
+  varying vec3 vColor;
+  varying float vAlpha;
+
+  void main() {
+    if (vAlpha <= 0.004) discard;
+    vec2 d = (vUv - 0.5) * 2.0;
+    float r2 = dot(d, d);
+    if (r2 > 1.0) discard;
+    // HDR Milky-Way Gaussian falloff: exceeds bloom threshold (1.02) so ONLY splats & stars bloom, never book covers
+    float outer = exp(-r2 * 3.1);
+    float inner = exp(-r2 * 11.0) * 0.72;
+    float intensity = clamp(outer * 0.85 + inner, 0.0, 1.4);
+    vec3 hdrColor = vColor * (1.55 + inner * 1.15);
+    gl_FragColor = vec4(hdrColor, intensity * vAlpha);
+  }
+`;
+
+const DOT_VERTEX_SHADER = /* glsl */ `
+  attribute vec3 aColor;
+  attribute float aAlpha;
+  attribute float aSize;
+  varying vec3 vColor;
+  varying float vAlpha;
+  void main() {
+    vColor = aColor;
+    vAlpha = aAlpha;
+    vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+    gl_PointSize = aSize * (240.0 / max(-mvPos.z, 1.0));
+    gl_Position = projectionMatrix * mvPos;
+  }
+`;
+
+const DOT_FRAGMENT_SHADER = /* glsl */ `
+  varying vec3 vColor;
+  varying float vAlpha;
+  void main() {
+    if (vAlpha <= 0.01) discard;
+    vec2 d = (gl_PointCoord - 0.5) * 2.0;
+    float r2 = dot(d, d);
+    if (r2 > 1.0) discard;
+    float core = exp(-r2 * 9.0);
+    float halo = exp(-r2 * 2.8) * 0.5;
+    // Push star cores cleanly into HDR range for crisp selective pinpoint bloom
+    gl_FragColor = vec4(vColor * (1.55 + core * 1.4), (core + halo) * vAlpha);
+  }
+`;
+
+const NEBULA_DOME_VERTEX = /* glsl */ `
+  varying vec3 vDir;
+  void main() {
+    vDir = normalize(position);
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+// SDF animated status-based border shader (solid brass, emerald comet, dashed slate, dashed violet, pulsing amber)
+const BORDER_VERTEX_SHADER = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const BORDER_FRAGMENT_SHADER = /* glsl */ `
+  varying vec2 vUv;
+  uniform float uTime;
+  uniform float uOpacity;
+  uniform float uActive;
+  uniform float uStatus; // 0=read, 1=reading, 2=unread, 3=planned, 4=mystery
+
+  void main() {
+    if (uOpacity <= 0.01) discard;
+    // Aspect matches cover plane (3.44 x 5.04)
+    vec2 p = vUv * vec2(3.44, 5.04);
+    vec2 halfSize = vec2(1.72, 2.52);
+    vec2 q = abs(p - halfSize);
+    float distEdge = max(halfSize.x - q.x, halfSize.y - q.y);
+    // Keep strictly the outer frame band around the cover
+    float frameMask = 1.0 - smoothstep(0.06, 0.145, distEdge);
+    if (frameMask <= 0.01) discard;
+
+    // Perimeter coordinate t in [0, 1) for traveling pulses & clean dashes
+    vec2 c = p - halfSize;
+    float perim = (atan(c.y / 2.52, c.x / 1.72) + 3.14159265) / 6.2831853;
+
+    vec3 col = vec3(0.878, 0.682, 0.376); // default antique brass (read)
+    float alpha = frameMask;
+
+    if (uStatus < 0.5) {
+      // READ: warm antique brass with subtle corner gleam when active
+      float corner = smoothstep(0.8, 1.45, length(c / halfSize));
+      col = mix(vec3(0.55, 0.45, 0.32), vec3(0.95, 0.78, 0.46), max(uActive, corner * 0.45));
+      alpha *= mix(0.62, 0.96, uActive);
+    } else if (uStatus < 1.5) {
+      // READING: emerald-jade with traveling comet pulse
+      float comet = pow(0.5 + 0.5 * sin((perim - uTime * 0.24) * 6.2831853), 10.0);
+      col = mix(vec3(0.22, 0.74, 0.56), vec3(0.82, 1.55, 1.25), comet);
+      alpha *= mix(0.75, 1.0, max(uActive, comet));
+    } else if (uStatus < 2.5) {
+      // UNREAD: cool dashed slate blueprint
+      float dash = smoothstep(0.38, 0.52, fract(perim * 28.0));
+      col = vec3(0.49, 0.57, 0.71);
+      alpha *= dash * mix(0.58, 0.9, uActive);
+    } else if (uStatus < 3.5) {
+      // PLANNED: dashed glowing iris-violet
+      float dash = smoothstep(0.32, 0.48, fract(perim * 24.0 + uTime * 0.04));
+      float pulse = 0.78 + 0.22 * sin(uTime * 2.1);
+      col = vec3(0.65, 0.54, 0.98) * (1.0 + uActive * 0.28);
+      alpha *= dash * pulse * mix(0.68, 0.96, uActive);
+    } else {
+      // MYSTERY: amber-gold pulsing double-ticked compass border
+      float ticks = 0.55 + 0.45 * smoothstep(0.45, 0.65, abs(sin(perim * 36.0)));
+      float pulse = 0.72 + 0.28 * sin(uTime * 2.6);
+      col = vec3(0.96, 0.73, 0.26) * (1.0 + pulse * 0.45);
+      alpha *= ticks * mix(0.78, 1.0, uActive);
+    }
+
+    gl_FragColor = vec4(col, alpha * uOpacity);
+  }
+`;
+
+// GPU stardust particle cloud morphing between orbiting real-cover pointcloud and assembled cover face
+const STARDUST_VERTEX_SHADER = /* glsl */ `
+  attribute float aNodeIndex;
+  attribute vec2 aTargetXY;
+  attribute vec3 aCloudOffset;
+  attribute vec3 aColor;
+  attribute vec3 aSwirl; // x=delay(0..1), y=orbitSpeed, z=sizeSeed
+  attribute float aWeight;
+
+  uniform sampler2D uNodeTex;
+  uniform float uTexWidth;
+  uniform float uTime;
+
+  varying vec3 vColor;
+  varying float vAlpha;
+
+  void main() {
+    if (aWeight <= 0.05) {
+      vAlpha = 0.0;
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+      return;
+    }
+
+    float u = (aNodeIndex + 0.5) / uTexWidth;
+    vec4 r0 = texture2D(uNodeTex, vec2(u, 0.125)); // xyz=worldPos, w=morph(0..1)
+    vec4 r1 = texture2D(uNodeTex, vec2(u, 0.375)); // xyz=coverRight, w=dim
+    vec4 r2 = texture2D(uNodeTex, vec2(u, 0.625)); // xyz=coverUp, w=coverScale
+    vec4 r3 = texture2D(uNodeTex, vec2(u, 0.875)); // xyz=coverFwd, w=dissolveFlash
+
+    float morphRaw = clamp(r0.w, 0.0, 1.0);
+    float delay = aSwirl.x;
+    float localMorph = smoothstep(delay * 0.44, 0.56 + delay * 0.44, morphRaw);
+    float easeM = localMorph * localMorph * (3.0 - 2.0 * localMorph);
+
+    // Gentle orbital drift in stardust cloud state
+    float t = uTime * aSwirl.y;
+    float cs = cos(t);
+    float sn = sin(t);
+    vec3 orb = vec3(
+      aCloudOffset.x * cs - aCloudOffset.z * sn,
+      aCloudOffset.y + sin(t * 1.5 + delay * 6.28) * 0.22,
+      aCloudOffset.x * sn + aCloudOffset.z * cs
+    );
+    vec3 cloudPos = r0.xyz + orb;
+
+    // Exact pixel location on the tilted floating cover face
+    vec3 coverPos = r0.xyz + (r1.xyz * aTargetXY.x + r2.xyz * aTargetXY.y) * r2.w + r3.xyz * 0.04;
+
+    // Organic spiral curl arc while flying from cloud -> cover (or dissolving back!)
+    float arc = sin(easeM * 3.14159265);
+    float swirlAngle = (1.0 - easeM) * 3.2 + delay * 6.28318;
+    vec3 swirlVec = (r1.xyz * cos(swirlAngle) + r2.xyz * sin(swirlAngle)) * (arc * (1.25 + delay * 1.4));
+    vec3 finalPos = mix(cloudPos, coverPos, easeM) + swirlVec;
+
+    vec4 mvPos = modelViewMatrix * vec4(finalPos, 1.0);
+    gl_Position = projectionMatrix * mvPos;
+
+    float dim = r1.w;
+    float flash = r3.w;
+    float twinkle = 0.78 + 0.22 * sin(uTime * 3.2 + delay * 28.0);
+    // Brighter & crisp during assembly/dissolve, gently subdued once solid cover settles underneath
+    float settleFade = 1.0 - smoothstep(0.86, 1.0, morphRaw) * 0.78;
+    float sizeFactor = mix(1.0, 1.45, arc) + flash * 0.9;
+    gl_PointSize = clamp((1.2 + aSwirl.z * 1.55) * sizeFactor * (92.0 / max(-mvPos.z, 1.0)), 1.0, 18.0);
+
+    // Push slightly into HDR so orbiting stardust catches subtle selective bloom!
+    float hdrBoost = mix(1.28, 1.85, arc) + flash * 1.65;
+    vColor = aColor * hdrBoost;
+    vAlpha = dim * twinkle * settleFade * mix(0.68, 0.96, arc + flash * 0.5);
+  }
+`;
+
+const STARDUST_FRAGMENT_SHADER = /* glsl */ `
+  varying vec3 vColor;
+  varying float vAlpha;
+  void main() {
+    if (vAlpha <= 0.01) discard;
+    vec2 d = (gl_PointCoord - 0.5) * 2.0;
+    float r2 = dot(d, d);
+    if (r2 > 1.0) discard;
+    float g = exp(-r2 * 4.2);
+    gl_FragColor = vec4(vColor, g * vAlpha);
+  }
+`;
+
+const NEBULA_DOME_FRAGMENT = /* glsl */ `
+  varying vec3 vDir;
+  uniform float uTime;
+
+  float hash(vec3 p) {
+    p = fract(p * 0.3183099 + 0.1);
+    p *= 17.0;
+    return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+  }
+
+  float noise(vec3 x) {
+    vec3 i = floor(x);
+    vec3 f = fract(x);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(mix(hash(i + vec3(0,0,0)), hash(i + vec3(1,0,0)), f.x),
+          mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+      mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x),
+          mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y),
+      f.z
+    );
+  }
+
+  float fbm(vec3 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 4; i++) {
+      v += a * noise(p);
+      p *= 2.03;
+      a *= 0.5;
+    }
+    return v;
+  }
+
+  void main() {
+    vec3 d = normalize(vDir);
+    // Subtle tilted Milky-Way galactic band
+    float bandAxis = dot(d, normalize(vec3(0.28, 0.88, -0.38)));
+    float band = exp(-bandAxis * bandAxis * 5.2);
+
+    float n1 = fbm(d * 2.7 + vec3(0.0, uTime * 0.004, 0.0));
+    float n2 = fbm(d * 5.4 + vec3(3.1, -1.7, 2.2));
+    float dust = smoothstep(0.32, 0.86, n1 * 0.65 + n2 * 0.45);
+
+    vec3 baseSky = vec3(0.004, 0.006, 0.014);
+    vec3 indigoCloud = vec3(0.016, 0.026, 0.072);
+    vec3 tealMist = vec3(0.014, 0.048, 0.068);
+    vec3 amberCore = vec3(0.052, 0.028, 0.013);
+
+    vec3 col = baseSky;
+    col += indigoCloud * dust * (0.45 + band * 0.95);
+    col += tealMist * band * smoothstep(0.38, 0.9, n2) * 0.65;
+    col += amberCore * pow(band, 2.2) * smoothstep(0.45, 0.88, n1) * 0.55;
+
+    gl_FragColor = vec4(col, 1.0);
+  }
+`;
+
+const MESH_VERTEX_SHADER = /* glsl */ `
+  attribute vec3 aColor;
+  attribute float aAlpha;
+  varying vec3 vColor;
+  varying float vAlpha;
+  void main() {
+    vColor = aColor;
+    vAlpha = aAlpha;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const MESH_FRAGMENT_SHADER = /* glsl */ `
+  varying vec3 vColor;
+  varying float vAlpha;
+  void main() {
+    if (vAlpha <= 0.004) discard;
+    gl_FragColor = vec4(vColor, vAlpha);
+  }
+`;
+
+function hashString(str: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function mulberry32(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0 || 0.0001)));
+  return t * t * (3 - 2 * t);
+}
+
+const DEFAULT_CAMERA_POS = new THREE.Vector3(0, 10, 68);
+
+export class SplatScene {
+  private container: HTMLElement;
+  private callbacks: SplatSceneCallbacks;
+  private renderer: THREE.WebGLRenderer;
+  private composer: EffectComposer;
+  private bloomPass: UnrealBloomPass;
+  private nebulaDome: THREE.Mesh<THREE.SphereGeometry, THREE.ShaderMaterial>;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private controls: OrbitControls;
+  private raycaster = new THREE.Raycaster();
+  private pointer = new THREE.Vector2(-99, -99);
+  private pointerScreen = { x: -999, y: -999 };
+  private pointerDownPos = { x: 0, y: 0 };
+
+  private nodes: SceneNode[] = [];
+  private splatMeta: SplatMeta[] = [];
+  private splatMesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.ShaderMaterial> | null = null;
+  private splatOffsetAttr: THREE.InstancedBufferAttribute | null = null;
+  private splatAlphaAttr: THREE.InstancedBufferAttribute | null = null;
+  private splatColorAttr: THREE.InstancedBufferAttribute | null = null;
+  private splatSizeAttr: THREE.InstancedBufferAttribute | null = null;
+
+  private meshLines: THREE.LineSegments<THREE.BufferGeometry, THREE.ShaderMaterial> | null = null;
+  private meshEdges: Array<[number, number]> = [];
+  private meshPosAttr: THREE.BufferAttribute | null = null;
+  private meshColorAttr: THREE.BufferAttribute | null = null;
+  private meshAlphaAttr: THREE.BufferAttribute | null = null;
+
+  private focusRing: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>;
+  private coverGroupRoot = new THREE.Group();
+  private ambientPoints: THREE.Points;
+
+  private layoutMode: LayoutMode = 'clustered';
+  private layoutLerpT = 1;
+  private focusRadius = 11.5;
+  private focusedNodeIndex: number | null = null;
+  private selectedNodeIndex: number | null = null;
+  private hoveredNodeIndex: number | null = null;
+  private matchedKeys: Set<string> | null = null;
+  private dotTexture: THREE.CanvasTexture;
+  private shadowTexture: THREE.CanvasTexture;
+  private camForward = new THREE.Vector3();
+  private camRight = new THREE.Vector3();
+  private camUp = new THREE.Vector3();
+  private tiltQuat = new THREE.Quaternion();
+  private tiltEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+
+  private camGoalPos: THREE.Vector3 | null = null;
+  private camGoalTarget: THREE.Vector3 | null = null;
+
+  private rafId = 0;
+  private clock = new THREE.Clock();
+  private elapsed = 0;
+  private reducedMotion = false;
+  private destroyed = false;
+  private extractedCache = new Set<string>();
+  private tempVec = new THREE.Vector3();
+  private tempColor = new THREE.Color();
+  private brassColor = new THREE.Color('#D4A359');
+  private slateEdgeColor = new THREE.Color('#64789E');
+  private anchorDots: THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial> | null = null;
+  private anchorDotPosAttr: THREE.BufferAttribute | null = null;
+  private anchorDotColorAttr: THREE.BufferAttribute | null = null;
+  private anchorDotAlphaAttr: THREE.BufferAttribute | null = null;
+  private anchorDotSizeAttr: THREE.BufferAttribute | null = null;
+  private stardustPoints: THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial> | null = null;
+  private stardustColorAttr: THREE.BufferAttribute | null = null;
+  private stardustWeightAttr: THREE.BufferAttribute | null = null;
+  private stardustNodeTex: THREE.DataTexture | null = null;
+  private stardustNodeData: Float32Array | null = null;
+  private stardustTexWidth = 256;
+  private inspectorOpen = false;
+
+  // --- High-Tech Neural Brain Intro → Supernova Explosion → Oort Cloud ---
+  private introState: 'brain' | 'exploding' | 'done' = 'brain';
+  private explodeTime = 0;
+  private brainPosMap = new Map<string, THREE.Vector3>();
+  private brainShellPoints: THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial> | null = null;
+  private brainShellLines: THREE.LineSegments<THREE.BufferGeometry, THREE.ShaderMaterial> | null = null;
+  private shockwaveRing: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>;
+  private neuralCyan = new THREE.Color('#3FE3FF');
+  private neuralCobalt = new THREE.Color('#4B6BFF');
+  private neuralGold = new THREE.Color('#FFE09A');
+  private brainScale = 1;
+  private brainGroup = new THREE.Group();
+  private resizeObserver: ResizeObserver;
+
+  private sharedCoverGeo = new THREE.PlaneGeometry(3.2, 4.8);
+  private sharedShadowGeo = new THREE.PlaneGeometry(4.0, 5.6);
+  private sharedBorderGeo = new THREE.PlaneGeometry(3.44, 5.04);
+
+  constructor(container: HTMLElement, callbacks: SplatSceneCallbacks) {
+    this.container = container;
+    this.callbacks = callbacks;
+    this.reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    const width = Math.max(container.clientWidth, 1);
+    const height = Math.max(container.clientHeight, 1);
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color('#060914');
+    this.scene.fog = new THREE.FogExp2('#060914', 0.0052);
+
+    this.camera = new THREE.PerspectiveCamera(48, width / height, 0.5, 320);
+    this.camera.position.copy(DEFAULT_CAMERA_POS);
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setSize(width, height);
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.06;
+    container.appendChild(this.renderer.domElement);
+
+    // WebGL2 HDR selective bloom pipeline (HalfFloat target so ONLY HDR splats/stars > 1.02 bloom — book covers stay crisp)
+    const hdrTarget = new THREE.WebGLRenderTarget(width, height, {
+      type: THREE.HalfFloatType,
+      samples: 4,
+    });
+    this.composer = new EffectComposer(this.renderer, hdrTarget);
+    this.composer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.composer.setSize(width, height);
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(width, height),
+      0.42, // strength: rich cosmic nebula glow
+      0.72, // radius: smooth atmospheric diffusion
+      1.02  // threshold: strictly above LDR book cover white (1.0) -> zero cover glow!
+    );
+    this.composer.addPass(this.bloomPass);
+    this.composer.addPass(new OutputPass());
+
+    // Procedural Milky-Way cosmic backdrop dome
+    this.nebulaDome = new THREE.Mesh(
+      new THREE.SphereGeometry(185, 32, 24),
+      new THREE.ShaderMaterial({
+        vertexShader: NEBULA_DOME_VERTEX,
+        fragmentShader: NEBULA_DOME_FRAGMENT,
+        uniforms: { uTime: { value: 0 } },
+        side: THREE.BackSide,
+        depthWrite: false,
+      })
+    );
+    this.scene.add(this.nebulaDome);
+
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.06;
+    this.controls.rotateSpeed = 0.55;
+    this.controls.zoomSpeed = 0.85;
+    this.controls.minDistance = 8;
+    this.controls.maxDistance = 95;
+    this.controls.addEventListener('start', () => {
+      this.camGoalPos = null;
+      this.camGoalTarget = null;
+    });
+
+    // Procedural soft circular dot & card drop-shadow textures
+    this.dotTexture = this.createCircularDotTexture();
+    this.shadowTexture = this.createCardShadowTexture();
+
+    // Subtle background archival dust layer
+    this.ambientPoints = this.createAmbientDust();
+    this.scene.add(this.ambientPoints);
+
+    // Razor-thin focus halo ring
+    this.focusRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.986, 1.0, 96),
+      new THREE.MeshBasicMaterial({
+        color: '#D4A359',
+        transparent: true,
+        opacity: 0,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    this.scene.add(this.focusRing);
+
+    this.scene.add(this.coverGroupRoot);
+
+    // Build high-tech 3D neural brain cortical shell + synaptic wireframe + supernova shockwave
+    this.buildBrainIntroGeometry();
+    this.scene.add(this.brainGroup);
+
+    this.shockwaveRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.86, 1.0, 96),
+      new THREE.MeshBasicMaterial({
+        color: '#6CEBFF',
+        transparent: true,
+        opacity: 0,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    this.scene.add(this.shockwaveRing);
+
+    // Pull slightly back at dramatic 3/4 angle for razor-sharp holographic neural brain framing
+    this.camera.position.set(22, 8, 44);
+
+    this.bindEvents();
+
+    this.resizeObserver = new ResizeObserver(() => this.handleResize());
+    this.resizeObserver.observe(container);
+
+    this.animate();
+  }
+
+  private createCircularDotTexture(): THREE.CanvasTexture {
+    const size = 64;
+    const c = document.createElement('canvas');
+    c.width = size;
+    c.height = size;
+    const ctx = c.getContext('2d')!;
+    const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+    g.addColorStop(0, 'rgba(255,255,255,1)');
+    g.addColorStop(0.38, 'rgba(255,255,255,0.92)');
+    g.addColorStop(0.7, 'rgba(255,255,255,0.22)');
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, size, size);
+    const tex = new THREE.CanvasTexture(c);
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  private createCardShadowTexture(): THREE.CanvasTexture {
+    const w = 128;
+    const h = 176;
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d')!;
+    const g = ctx.createRadialGradient(w / 2, h / 2, 18, w / 2, h / 2, Math.max(w, h) * 0.5);
+    g.addColorStop(0, 'rgba(0,0,0,0.85)');
+    g.addColorStop(0.62, 'rgba(0,0,0,0.42)');
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, w, h);
+    const tex = new THREE.CanvasTexture(c);
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  private sampleBrainPoint(u: number, v: number, hemisphere: number, isCerebellum: boolean, rng: () => number): THREE.Vector3 {
+    const theta = u * Math.PI * 2;
+    const phi = Math.acos(2 * v - 1);
+    let sx = Math.sin(phi) * Math.cos(theta);
+    let sy = Math.sin(phi) * Math.sin(theta);
+    let sz = Math.cos(phi);
+
+    if (isCerebellum) {
+      // Distinct tucked cerebellum at lower posterior brain
+      return new THREE.Vector3(
+        hemisphere * (2.6 + Math.abs(sx) * 2.2) + sx * 1.1,
+        -4.9 + sy * 2.1,
+        -5.8 + sz * 2.5
+      );
+    }
+
+    // Cerebral hemisphere proportions: elongated front-to-back, domed top, flat base
+    sx = Math.abs(sx);
+    let x = hemisphere * (0.95 + sx * 6.9);
+    let y = sy * 6.1;
+    let z = sz * 9.8;
+
+    // Tuck lower inner temporal lobe subtly outward & forward
+    if (y < 0.4) {
+      y *= 0.68;
+      if (z > -2.8 && z < 4.4) {
+        x += hemisphere * (0.4 - y * 0.16) * 0.75;
+        y -= 0.7;
+      }
+    }
+    if (z > 4.0) {
+      x *= 1.0 - (z - 4.0) * 0.032;
+    }
+
+    // Cortical fold ripples (gyri & sulci)
+    const fold =
+      0.94 +
+      0.085 * Math.sin(x * 0.95 + z * 0.72) * Math.cos(y * 1.05 - z * 0.55) +
+      0.045 * Math.sin(z * 1.65 - x * 1.2) +
+      (rng() - 0.5) * 0.04;
+
+    return new THREE.Vector3(x * fold, (y + 1.1) * fold, z * fold);
+  }
+
+  private buildBrainIntroGeometry() {
+    const rng = mulberry32(90210);
+    const total = 440;
+    const pts: THREE.Vector3[] = [];
+    const positions = new Float32Array(total * 3);
+    const colors = new Float32Array(total * 3);
+    const alphas = new Float32Array(total);
+    const sizes = new Float32Array(total);
+
+    for (let i = 0; i < total; i++) {
+      const hemisphere = i % 2 === 0 ? -1 : 1;
+      const isCerebellum = i > total * 0.87;
+      const p = this.sampleBrainPoint(rng(), rng(), hemisphere, isCerebellum, rng);
+      pts.push(p);
+      positions[i * 3] = p.x;
+      positions[i * 3 + 1] = p.y;
+      positions[i * 3 + 2] = p.z;
+      const c = isCerebellum
+        ? new THREE.Color('#7C8CFF')
+        : rng() > 0.78
+          ? new THREE.Color('#FFE09A')
+          : rng() > 0.42
+            ? new THREE.Color('#3FE3FF')
+            : new THREE.Color('#4B78FF');
+      colors[i * 3] = c.r;
+      colors[i * 3 + 1] = c.g;
+      colors[i * 3 + 2] = c.b;
+      alphas[i] = 0.28 + rng() * 0.24;
+      sizes[i] = 0.72 + rng() * 0.9;
+    }
+
+    const ptGeo = new THREE.BufferGeometry();
+    ptGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    ptGeo.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+    ptGeo.setAttribute('aAlpha', new THREE.BufferAttribute(alphas, 1));
+    ptGeo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+
+    const ptMat = new THREE.ShaderMaterial({
+      vertexShader: DOT_VERTEX_SHADER,
+      fragmentShader: DOT_FRAGMENT_SHADER,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.NormalBlending,
+    });
+    this.brainShellPoints = new THREE.Points(ptGeo, ptMat);
+    this.brainGroup.add(this.brainShellPoints);
+
+    // Dense high-tech synaptic wireframe edges connecting cortical neighbors & corpus callosum bridges
+    const edgeVerts: number[] = [];
+    const edgeCols: number[] = [];
+    const edgeAlphas: number[] = [];
+    const seen = new Set<string>();
+
+    for (let i = 0; i < total; i++) {
+      const pi = pts[i];
+      const dists: Array<{ j: number; d: number }> = [];
+      for (let j = 0; j < total; j++) {
+        if (i === j) continue;
+        const d = pi.distanceTo(pts[j]);
+        if (d < 4.6) dists.push({ j, d });
+      }
+      dists.sort((a, b) => a.d - b.d);
+      for (let m = 0; m < Math.min(3, dists.length); m++) {
+        const j = dists[m].j;
+        const a = Math.min(i, j);
+        const b = Math.max(i, j);
+        const key = `${a}:${b}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const pj = pts[j];
+        edgeVerts.push(pi.x, pi.y, pi.z, pj.x, pj.y, pj.z);
+        const bridge = pi.x * pj.x < 0;
+        const col = bridge ? new THREE.Color('#F5C469') : rng() > 0.45 ? new THREE.Color('#22D3EE') : new THREE.Color('#4B78FF');
+        edgeCols.push(col.r, col.g, col.b, col.r, col.g, col.b);
+        const op = bridge ? 0.52 : 0.34;
+        edgeAlphas.push(op, op);
+      }
+    }
+
+    const lineGeo = new THREE.BufferGeometry();
+    lineGeo.setAttribute('position', new THREE.Float32BufferAttribute(edgeVerts, 3));
+    lineGeo.setAttribute('aColor', new THREE.Float32BufferAttribute(edgeCols, 3));
+    lineGeo.setAttribute('aAlpha', new THREE.Float32BufferAttribute(edgeAlphas, 1));
+    const lineMat = new THREE.ShaderMaterial({
+      vertexShader: MESH_VERTEX_SHADER,
+      fragmentShader: MESH_FRAGMENT_SHADER,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.NormalBlending,
+    });
+    this.brainShellLines = new THREE.LineSegments(lineGeo, lineMat);
+    this.brainGroup.add(this.brainShellLines);
+  }
+
+  public setSkipIntro(skip: boolean) {
+    if (skip && this.introState !== 'done') {
+      this.introState = 'done';
+      this.brainGroup.visible = false;
+      this.shockwaveRing.material.opacity = 0;
+      this.camera.position.copy(DEFAULT_CAMERA_POS);
+      this.controls.target.set(0, 0, 0);
+      for (const n of this.nodes) {
+        n.pos.copy(n.layouts[this.layoutMode]);
+        n.targetPos.copy(n.layouts[this.layoutMode]);
+      }
+      this.callbacks.onIntroComplete?.();
+    }
+  }
+
+  public explodeIntro() {
+    if (this.introState !== 'brain') return;
+    this.introState = 'exploding';
+    this.explodeTime = 0;
+    this.focusedNodeIndex = null;
+    this.selectedNodeIndex = null;
+    this.camGoalTarget = new THREE.Vector3(0, 0, 0);
+    this.camGoalPos = DEFAULT_CAMERA_POS.clone();
+  }
+
+  public replayIntro() {
+    this.introState = 'brain';
+    this.explodeTime = 0;
+    this.focusedNodeIndex = null;
+    this.selectedNodeIndex = null;
+    this.inspectorOpen = false;
+    this.brainGroup.visible = true;
+    this.brainGroup.scale.setScalar(1);
+    this.shockwaveRing.material.opacity = 0;
+    this.camGoalTarget = new THREE.Vector3(0, 0, 0);
+    this.camGoalPos = new THREE.Vector3(22, 8, 44);
+    for (const n of this.nodes) {
+      const bp = this.brainPosMap.get(n.key);
+      if (bp) n.pos.copy(bp);
+      n.morphProgress = 0;
+      n.coverAlpha = 0;
+    }
+  }
+
+  private createAmbientDust(): THREE.Points {
+    // Multi-temperature distant starfield for Milky-Way depth
+    const count = 1350;
+    const rng = mulberry32(4242);
+    const positions = new Float32Array(count * 3);
+    const colors = new Float32Array(count * 3);
+    const palette = [
+      new THREE.Color('#CFE0FF'), // cool blue star
+      new THREE.Color('#F6F2EA'), // warm white
+      new THREE.Color('#FFE0B0'), // amber dust star
+      new THREE.Color('#9EC5F2'), // pale cyan
+    ];
+    for (let i = 0; i < count; i++) {
+      const r = 38 + rng() * 115;
+      const theta = rng() * Math.PI * 2;
+      const phi = Math.acos(2 * rng() - 1);
+      // Slight band concentration for Milky-Way feel
+      const bandFlatten = i % 3 === 0 ? 0.36 : 0.85;
+      positions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+      positions[i * 3 + 1] = r * Math.sin(phi) * Math.sin(theta) * bandFlatten;
+      positions[i * 3 + 2] = r * Math.cos(phi);
+      const c = palette[Math.floor(rng() * palette.length)];
+      const brightness = 0.45 + rng() * 0.72;
+      colors[i * 3] = c.r * brightness;
+      colors[i * 3 + 1] = c.g * brightness;
+      colors[i * 3 + 2] = c.b * brightness;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    const mat = new THREE.PointsMaterial({
+      size: 0.62,
+      map: this.dotTexture,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.68,
+      depthWrite: false,
+      alphaTest: 0.02,
+      blending: THREE.AdditiveBlending,
+    });
+    return new THREE.Points(geo, mat);
+  }
+
+  private computeLayouts(items: Array<{ key: string; author: string; series: string | null; palette: string[]; kind: 'book' | 'stack' }>): Map<string, Record<LayoutMode, THREE.Vector3>> {
+    const n = items.length;
+    const chaosMap = new Map<string, THREE.Vector3>();
+    const clusterMap = new Map<string, THREE.Vector3>();
+    const chromMap = new Map<string, THREE.Vector3>();
+
+    // 1. Pure Organic Chaos (seeded 3D ellipsoid + repulsion pass)
+    const chaosPts: THREE.Vector3[] = [];
+    for (let i = 0; i < n; i++) {
+      const rng = mulberry32(hashString(items[i].key));
+      const r = 8 + Math.cbrt(rng()) * 20;
+      const theta = rng() * Math.PI * 2;
+      const phi = Math.acos(2 * rng() - 1);
+      const p = new THREE.Vector3(
+        r * Math.sin(phi) * Math.cos(theta) * 1.32,
+        r * Math.sin(phi) * Math.sin(theta) * 0.76,
+        r * Math.cos(phi) * 0.96
+      );
+      chaosPts.push(p);
+    }
+    this.applyRepulsion(chaosPts, 3.6, 5);
+    items.forEach((it, i) => chaosMap.set(it.key, chaosPts[i]));
+
+    // 2. Soft-Clustered Chaos (series/author gravity + organic jitter)
+    const groupCenters = new Map<string, THREE.Vector3>();
+    const uniqueGroups = Array.from(
+      new Set(items.map((it) => (it.kind === 'stack' ? `stack:${it.key}` : (it.series || it.author).toLowerCase())))
+    );
+    uniqueGroups.forEach((g, idx) => {
+      const rng = mulberry32(hashString(`grp:${g}`));
+      const goldenAngle = idx * 2.3999632;
+      const t = (idx + 0.5) / Math.max(uniqueGroups.length, 1);
+      const y = (1 - 2 * t) * 12;
+      const rad = Math.sqrt(Math.max(0.05, 1 - Math.pow(1 - 2 * t, 2))) * 22;
+      groupCenters.set(
+        g,
+        new THREE.Vector3(
+          Math.cos(goldenAngle) * rad * 1.2 + (rng() - 0.5) * 6,
+          y + (rng() - 0.5) * 5,
+          Math.sin(goldenAngle) * rad * 0.95 + (rng() - 0.5) * 6
+        )
+      );
+    });
+    const clusterPts: THREE.Vector3[] = items.map((it) => {
+      const gKey = it.kind === 'stack' ? `stack:${it.key}` : (it.series || it.author).toLowerCase();
+      const center = groupCenters.get(gKey) || new THREE.Vector3();
+      const rng = mulberry32(hashString(`cl:${it.key}`));
+      return new THREE.Vector3(
+        center.x + (rng() - 0.5) * 8.5,
+        center.y + (rng() - 0.5) * 6.5,
+        center.z + (rng() - 0.5) * 8.5
+      );
+    });
+    this.applyRepulsion(clusterPts, 3.3, 4);
+    items.forEach((it, i) => clusterMap.set(it.key, clusterPts[i]));
+
+    // 3. Chromatic Nebula (hue azimuth, luminance elevation, saturation radius)
+    const chromPts: THREE.Vector3[] = items.map((it) => {
+      const rng = mulberry32(hashString(`ch:${it.key}`));
+      const hsl = hexToHsl(it.palette[0] || '#5B667C');
+      const angle = (hsl.h / 360) * Math.PI * 2 + (rng() - 0.5) * 0.35;
+      const rad = 6.5 + hsl.s * 22 + (rng() - 0.5) * 4.2;
+      const elev = (hsl.l - 0.45) * 26 + (rng() - 0.5) * 4.5;
+      return new THREE.Vector3(Math.cos(angle) * rad * 1.18, elev, Math.sin(angle) * rad * 0.95);
+    });
+    this.applyRepulsion(chromPts, 3.1, 4);
+    items.forEach((it, i) => chromMap.set(it.key, chromPts[i]));
+
+    const result = new Map<string, Record<LayoutMode, THREE.Vector3>>();
+    this.brainPosMap.clear();
+    items.forEach((it, idx) => {
+      result.set(it.key, {
+        chaos: chaosMap.get(it.key)!,
+        clustered: clusterMap.get(it.key)!,
+        chromatic: chromMap.get(it.key)!,
+      });
+      const brng = mulberry32(hashString(`br:${it.key}`));
+      const hemisphere = idx % 2 === 0 ? -1 : 1;
+      const isCerebellum = idx > n * 0.87;
+      this.brainPosMap.set(it.key, this.sampleBrainPoint(brng(), brng(), hemisphere, isCerebellum, brng));
+    });
+    return result;
+  }
+
+  private applyRepulsion(pts: THREE.Vector3[], minDist: number, iterations: number) {
+    const diff = new THREE.Vector3();
+    for (let iter = 0; iter < iterations; iter++) {
+      for (let i = 0; i < pts.length; i++) {
+        for (let j = i + 1; j < pts.length; j++) {
+          diff.subVectors(pts[i], pts[j]);
+          const d = diff.length();
+          if (d < minDist && d > 0.0001) {
+            const push = ((minDist - d) / d) * 0.42;
+            pts[i].addScaledVector(diff, push);
+            pts[j].addScaledVector(diff, -push);
+          }
+        }
+      }
+    }
+  }
+
+  public setData(books: Book[], stacks: BulkStack[]) {
+    // Remember focus key if data refreshes
+    const prevFocusKey = this.focusedNodeIndex !== null ? this.nodes[this.focusedNodeIndex]?.key : null;
+
+    const oldMap = new Map(this.nodes.map((n) => [n.key, n]));
+    const items = [
+      ...books.map((b) => ({
+        key: `book:${b.id}`,
+        kind: 'book' as const,
+        id: b.id,
+        title: b.title,
+        subtitle: b.series ? `${b.author} · ${b.series}${b.seriesIndex ? ` #${b.seriesIndex}` : ''}` : b.author,
+        badge: b.status === 'unread' ? 'Unread slot' : b.status === 'mystery' ? 'Memory clue' : b.status === 'reading' ? 'Reading' : undefined,
+        book: b,
+        author: b.author,
+        series: b.series,
+        palette: b.palette && b.palette.length > 0 ? b.palette : ['#5B667C', '#3A4354', '#7C879C', '#1A1F2B'],
+        isUnread: b.status === 'unread',
+        isMystery: b.status === 'mystery',
+      })),
+      ...stacks.map((s) => ({
+        key: `stack:${s.id}`,
+        kind: 'stack' as const,
+        id: s.id,
+        title: s.name,
+        subtitle: s.author ? `${s.author} · Footnote stack` : 'Footnote stack',
+        badge: `~${s.approxMin}–${s.approxMax} read`,
+        stack: s,
+        author: s.author || s.name,
+        series: null,
+        palette: s.palette && s.palette.length > 0 ? s.palette : ['#D4A359', '#E5B842', '#4D8EB8', '#1C2230'],
+        isUnread: false,
+        isMystery: false,
+      })),
+    ];
+
+    const layoutsMap = this.computeLayouts(items);
+    const nextNodes: SceneNode[] = [];
+    const aliveKeys = new Set<string>();
+
+    for (const it of items) {
+      aliveKeys.add(it.key);
+      const existing = oldMap.get(it.key);
+      const layouts = layoutsMap.get(it.key)!;
+      const targetPos = layouts[this.layoutMode].clone();
+      const loadedKey = it.kind === 'book' ? `${it.book!.coverPath || 'proc'}:${it.book!.status}:${it.book!.title}:${it.palette[0]}` : `stack:${it.stack!.name}:${it.stack!.approxMin}:${it.stack!.approxMax}`;
+
+      const isPlanned = it.kind === 'book' && it.book!.status === 'planned';
+      const nodeStatus: BookStatus | 'stack' = it.kind === 'book' ? it.book!.status : 'stack';
+
+      if (existing) {
+        existing.title = it.title;
+        existing.subtitle = it.subtitle;
+        existing.badge = it.badge;
+        existing.book = it.kind === 'book' ? it.book : undefined;
+        existing.stack = it.kind === 'stack' ? it.stack : undefined;
+        existing.status = nodeStatus;
+        existing.palette = it.palette;
+        existing.isUnread = it.isUnread;
+        existing.isPlanned = isPlanned;
+        existing.isMystery = it.isMystery;
+        existing.coverBorder.material.uniforms.uStatus.value = statusToCode(it.kind === 'book' ? it.book!.status : 'read');
+        existing.layouts = layouts;
+        existing.startPos.copy(existing.pos);
+        existing.targetPos.copy(targetPos);
+        if (existing.coverLoadedKey !== loadedKey) {
+          this.loadNodeCoverTexture(existing, loadedKey);
+        }
+        nextNodes.push(existing);
+      } else {
+        const mat = new THREE.MeshBasicMaterial({
+          transparent: true,
+          opacity: 0,
+          side: THREE.DoubleSide,
+          depthWrite: true,
+          toneMapped: false,
+        });
+        const coverMesh = new THREE.Mesh(this.sharedCoverGeo, mat);
+        const shadowMat = new THREE.MeshBasicMaterial({
+          map: this.shadowTexture,
+          transparent: true,
+          opacity: 0,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        });
+        const coverShadow = new THREE.Mesh(this.sharedShadowGeo, shadowMat);
+        coverShadow.position.z = -0.14;
+        const borderMat = new THREE.ShaderMaterial({
+          vertexShader: BORDER_VERTEX_SHADER,
+          fragmentShader: BORDER_FRAGMENT_SHADER,
+          uniforms: {
+            uTime: { value: 0 },
+            uOpacity: { value: 0 },
+            uActive: { value: 0 },
+            uStatus: { value: statusToCode(it.kind === 'book' ? it.book!.status : 'read') },
+          },
+          transparent: true,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        });
+        const coverBorder = new THREE.Mesh(this.sharedBorderGeo, borderMat);
+        coverBorder.position.z = -0.025;
+        const coverGroup = new THREE.Group();
+        coverGroup.add(coverShadow);
+        coverGroup.add(coverBorder);
+        coverGroup.add(coverMesh);
+        coverGroup.visible = false;
+        this.coverGroupRoot.add(coverGroup);
+
+        const node: SceneNode = {
+          key: it.key,
+          kind: it.kind,
+          id: it.id,
+          title: it.title,
+          subtitle: it.subtitle,
+          badge: it.badge,
+          book: it.kind === 'book' ? it.book : undefined,
+          stack: it.kind === 'stack' ? it.stack : undefined,
+          status: nodeStatus,
+          palette: it.palette,
+          isUnread: it.isUnread,
+          isPlanned,
+          isMystery: it.isMystery,
+          pos: this.introState === 'brain' ? (this.brainPosMap.get(it.key)?.clone() || targetPos.clone()) : targetPos.clone(),
+          startPos: targetPos.clone(),
+          targetPos,
+          layouts,
+          splatStart: 0,
+          splatCount: 0,
+          stardustSlot: 0,
+          stardustSample: null,
+          coverMesh,
+          coverShadow,
+          coverBorder,
+          coverGroup,
+          coverAlpha: 0,
+          morphProgress: 0,
+          bringProgress: 0,
+          hoverProgress: 0,
+          dissolveTimer: 0,
+          spreadOffset: new THREE.Vector3(),
+          targetSpread: new THREE.Vector3(),
+          coverLoadedKey: '',
+          targetOpacity: 1,
+          currentDim: 1,
+          seedHash: hashString(it.key),
+        };
+        this.loadNodeCoverTexture(node, loadedKey);
+        nextNodes.push(node);
+      }
+    }
+
+    // Dispose removed nodes
+    for (const [k, oldNode] of oldMap.entries()) {
+      if (!aliveKeys.has(k)) {
+        this.coverGroupRoot.remove(oldNode.coverGroup);
+        oldNode.coverMesh.material.map?.dispose();
+        oldNode.coverMesh.material.dispose();
+        oldNode.coverShadow.material.dispose();
+        oldNode.coverBorder.material.dispose();
+      }
+    }
+
+    this.nodes = nextNodes;
+    this.layoutLerpT = 1;
+    this.rebuildSplats();
+    this.rebuildStardust();
+    this.rebuildProximityMesh();
+
+    if (prevFocusKey) {
+      const idx = this.nodes.findIndex((n) => n.key === prevFocusKey);
+      this.focusedNodeIndex = idx >= 0 ? idx : null;
+    } else {
+      this.focusedNodeIndex = null;
+    }
+    this.emitFocusInfo();
+  }
+
+  private loadNodeCoverTexture(node: SceneNode, loadedKey: string) {
+    node.coverLoadedKey = loadedKey;
+    // Render crisp procedural cover immediately so nothing is ever blank
+    const procCanvas =
+      node.kind === 'book' ? renderProceduralBookCover(node.book!) : renderProceduralStackCover(node.stack!);
+    const procTex = new THREE.CanvasTexture(procCanvas);
+    procTex.colorSpace = THREE.SRGBColorSpace;
+    procTex.anisotropy = 4;
+    node.coverMesh.material.map?.dispose();
+    node.coverMesh.material.map = procTex;
+    node.coverMesh.material.needsUpdate = true;
+
+    // Immediately sample procedural cover into stardust colors
+    node.stardustSample = sampleCoverToStardust(procCanvas, node.palette);
+    this.writeNodeStardustColors(node);
+
+    // If a cached/uploaded cover image exists, load it seamlessly on top, extract palette & re-sample stardust
+    if (node.kind === 'book' && node.book?.coverPath) {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      const expectedKey = loadedKey;
+      img.onload = () => {
+        if (this.destroyed || node.coverLoadedKey !== expectedKey) return;
+        const tex = new THREE.Texture(img);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.anisotropy = 4;
+        tex.needsUpdate = true;
+        node.coverMesh.material.map?.dispose();
+        node.coverMesh.material.map = tex;
+        node.coverMesh.material.needsUpdate = true;
+
+        // Re-sample exact real artwork pixels into this book's orbiting stardust cloud!
+        node.stardustSample = sampleCoverToStardust(img, node.palette);
+        this.writeNodeStardustColors(node);
+
+        // Saturation-weighted palette extraction straight from real artwork
+        const extractKey = `${node.book!.id}:${node.book!.coverPath}`;
+        if (!this.extractedCache.has(extractKey)) {
+          this.extractedCache.add(extractKey);
+          try {
+            const palette = extractPaletteFromImage(img, 4);
+            if (palette.length >= 3) {
+              const differs = palette.some((hex, idx) => hex.toUpperCase() !== (node.palette[idx] || '').toUpperCase());
+              if (differs) {
+                node.palette = palette;
+                this.updateNodeSplatColors(node);
+                this.callbacks.onPaletteExtracted(node.book!.id, palette);
+              }
+            }
+          } catch {
+            // ignore tainted canvas edge cases
+          }
+        }
+      };
+      img.src = node.book.coverPath;
+    }
+  }
+
+  private updateNodeSplatColors(node: SceneNode) {
+    if (!this.splatColorAttr) return;
+    const arr = this.splatColorAttr.array as Float32Array;
+    for (let i = node.splatStart; i < node.splatStart + node.splatCount; i++) {
+      const hex = node.palette[i % node.palette.length] || node.palette[0];
+      const c = new THREE.Color(hex);
+      arr[i * 3] = c.r;
+      arr[i * 3 + 1] = c.g;
+      arr[i * 3 + 2] = c.b;
+      if (this.splatMeta[i]) this.splatMeta[i].color.copy(c);
+    }
+    this.splatColorAttr.needsUpdate = true;
+  }
+
+  private rebuildSplats() {
+    if (this.splatMesh) {
+      this.scene.remove(this.splatMesh);
+      this.splatMesh.geometry.dispose();
+      this.splatMesh.material.dispose();
+    }
+
+    this.splatMeta = [];
+    for (let idx = 0; idx < this.nodes.length; idx++) {
+      const node = this.nodes[idx];
+      const rng = mulberry32(node.seedHash + 911);
+      node.splatStart = this.splatMeta.length;
+
+      if (node.kind === 'stack') {
+        // Dense swirling knot of 26 tiny splats + 1 soft warm brass halo
+        const count = 26;
+        for (let k = 0; k < count; k++) {
+          const theta = rng() * Math.PI * 2;
+          const phi = Math.acos(2 * rng() - 1);
+          const orbitRadius = 0.65 + rng() * 2.1;
+          const localOffset = new THREE.Vector3(
+            orbitRadius * Math.sin(phi) * Math.cos(theta),
+            orbitRadius * Math.sin(phi) * Math.sin(theta) * 0.85,
+            orbitRadius * Math.cos(phi)
+          );
+          const hex = node.palette[k % node.palette.length] || '#D4A359';
+          this.splatMeta.push({
+            nodeIndex: idx,
+            localOffset,
+            orbitSpeed: (0.18 + rng() * 0.35) * (k % 2 === 0 ? 1 : -1),
+            orbitRadius,
+            baseSize: 1.55 + rng() * 1.15,
+            aspect: 1.25 + rng() * 0.72,
+            angle: rng() * Math.PI,
+            color: new THREE.Color(hex),
+            isStack: true,
+            isHalo: false,
+          });
+        }
+        // Soft expansive Milky-Way halo around the knot
+        this.splatMeta.push({
+          nodeIndex: idx,
+          localOffset: new THREE.Vector3(0, 0, 0),
+          orbitSpeed: 0,
+          orbitRadius: 0,
+          baseSize: 10.5,
+          aspect: 1.22,
+          angle: rng() * Math.PI,
+          color: new THREE.Color(node.palette[0] || '#D4A359'),
+          isStack: true,
+          isHalo: true,
+        });
+      } else {
+        // Layer A: wide soft atmospheric nebula halo per book for true Milky-Way diffusion
+        this.splatMeta.push({
+          nodeIndex: idx,
+          localOffset: new THREE.Vector3((rng() - 0.5) * 0.4, (rng() - 0.5) * 0.4, 0),
+          orbitSpeed: 0,
+          orbitRadius: 0,
+          baseSize: node.isUnread ? 4.4 : node.isMystery ? 8.8 : 7.2 + rng() * 1.8,
+          aspect: 1.25 + rng() * 0.45,
+          angle: rng() * Math.PI,
+          color: new THREE.Color(node.isUnread ? '#4D658C' : node.palette[0] || '#D4A359'),
+          isStack: false,
+          isHalo: true,
+        });
+        // Layer B: micro-cluster of 4 vivid elongated Gaussian splats sampled from cover palette
+        const count = node.isUnread ? 3 : 4;
+        for (let k = 0; k < count; k++) {
+          const a = (k / count) * Math.PI * 2 + rng() * 0.85;
+          const r = k === 0 ? 0.16 : 0.55 + rng() * 0.88;
+          const localOffset = new THREE.Vector3(
+            Math.cos(a) * r,
+            (rng() - 0.5) * 0.85,
+            Math.sin(a) * r
+          );
+          const hex = node.isUnread
+            ? '#7490BD'
+            : node.palette[k % node.palette.length] || node.palette[0];
+          this.splatMeta.push({
+            nodeIndex: idx,
+            localOffset,
+            orbitSpeed: 0.08 + rng() * 0.1,
+            orbitRadius: r,
+            baseSize: node.isUnread ? 1.85 + rng() * 0.55 : node.isMystery ? 2.9 + rng() * 0.85 : 2.2 + rng() * 0.95,
+            aspect: 1.25 + rng() * 0.72,
+            angle: rng() * Math.PI,
+            color: new THREE.Color(hex),
+            isStack: false,
+            isHalo: false,
+          });
+        }
+      }
+      node.splatCount = this.splatMeta.length - node.splatStart;
+    }
+
+    const total = this.splatMeta.length;
+    const baseQuad = new THREE.PlaneGeometry(1, 1);
+    const instGeo = new THREE.InstancedBufferGeometry();
+    instGeo.index = baseQuad.index;
+    instGeo.attributes.position = baseQuad.attributes.position;
+    instGeo.attributes.uv = baseQuad.attributes.uv;
+    instGeo.instanceCount = total;
+
+    const offsets = new Float32Array(total * 3);
+    const colors = new Float32Array(total * 3);
+    const sizes = new Float32Array(total);
+    const aspects = new Float32Array(total);
+    const angles = new Float32Array(total);
+    const alphas = new Float32Array(total);
+
+    for (let i = 0; i < total; i++) {
+      const m = this.splatMeta[i];
+      const np = this.nodes[m.nodeIndex].pos;
+      offsets[i * 3] = np.x + m.localOffset.x;
+      offsets[i * 3 + 1] = np.y + m.localOffset.y;
+      offsets[i * 3 + 2] = np.z + m.localOffset.z;
+      colors[i * 3] = m.color.r;
+      colors[i * 3 + 1] = m.color.g;
+      colors[i * 3 + 2] = m.color.b;
+      sizes[i] = m.baseSize;
+      aspects[i] = m.aspect;
+      angles[i] = m.angle;
+      alphas[i] = m.isHalo ? 0.12 : 0.72;
+    }
+
+    this.splatOffsetAttr = new THREE.InstancedBufferAttribute(offsets, 3);
+    this.splatColorAttr = new THREE.InstancedBufferAttribute(colors, 3);
+    this.splatSizeAttr = new THREE.InstancedBufferAttribute(sizes, 1);
+    this.splatAlphaAttr = new THREE.InstancedBufferAttribute(alphas, 1);
+
+    instGeo.setAttribute('aOffset', this.splatOffsetAttr);
+    instGeo.setAttribute('aColor', this.splatColorAttr);
+    instGeo.setAttribute('aSize', this.splatSizeAttr);
+    instGeo.setAttribute('aAspect', new THREE.InstancedBufferAttribute(aspects, 1));
+    instGeo.setAttribute('aAngle', new THREE.InstancedBufferAttribute(angles, 1));
+    instGeo.setAttribute('aAlpha', this.splatAlphaAttr);
+
+    const mat = new THREE.ShaderMaterial({
+      vertexShader: SPLAT_VERTEX_SHADER,
+      fragmentShader: SPLAT_FRAGMENT_SHADER,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+
+    this.splatMesh = new THREE.Mesh(instGeo, mat);
+    this.splatMesh.frustumCulled = false;
+    this.scene.add(this.splatMesh);
+
+    // Custom shader glowing star anchor dots — fade cleanly to 0 when a book/stack reveals its cover
+    if (this.anchorDots) {
+      this.scene.remove(this.anchorDots);
+      this.anchorDots.geometry.dispose();
+      this.anchorDots.material.dispose();
+    }
+    const dotPos = new Float32Array(this.nodes.length * 3);
+    const dotCol = new Float32Array(this.nodes.length * 3);
+    const dotAlpha = new Float32Array(this.nodes.length);
+    const dotSize = new Float32Array(this.nodes.length);
+    for (let i = 0; i < this.nodes.length; i++) {
+      const n = this.nodes[i];
+      dotPos[i * 3] = n.pos.x;
+      dotPos[i * 3 + 1] = n.pos.y;
+      dotPos[i * 3 + 2] = n.pos.z;
+      const c = new THREE.Color(n.isUnread ? '#9CB4D8' : n.palette[1] || n.palette[0] || '#F5EFE2');
+      c.lerp(new THREE.Color('#FFF8EC'), 0.62);
+      dotCol[i * 3] = c.r;
+      dotCol[i * 3 + 1] = c.g;
+      dotCol[i * 3 + 2] = c.b;
+      dotAlpha[i] = 1.0;
+      dotSize[i] = n.kind === 'stack' ? 3.8 : n.isMystery ? 3.2 : 2.6;
+    }
+    this.anchorDotPosAttr = new THREE.BufferAttribute(dotPos, 3);
+    this.anchorDotColorAttr = new THREE.BufferAttribute(dotCol, 3);
+    this.anchorDotAlphaAttr = new THREE.BufferAttribute(dotAlpha, 1);
+    this.anchorDotSizeAttr = new THREE.BufferAttribute(dotSize, 1);
+    const dotGeo = new THREE.BufferGeometry();
+    dotGeo.setAttribute('position', this.anchorDotPosAttr);
+    dotGeo.setAttribute('aColor', this.anchorDotColorAttr);
+    dotGeo.setAttribute('aAlpha', this.anchorDotAlphaAttr);
+    dotGeo.setAttribute('aSize', this.anchorDotSizeAttr);
+    const dotMat = new THREE.ShaderMaterial({
+      vertexShader: DOT_VERTEX_SHADER,
+      fragmentShader: DOT_FRAGMENT_SHADER,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.anchorDots = new THREE.Points(dotGeo, dotMat);
+    this.anchorDots.frustumCulled = false;
+    this.scene.add(this.anchorDots);
+  }
+
+  private rebuildStardust() {
+    if (this.stardustPoints) {
+      this.scene.remove(this.stardustPoints);
+      this.stardustPoints.geometry.dispose();
+      this.stardustPoints.material.dispose();
+    }
+    if (this.stardustNodeTex) {
+      this.stardustNodeTex.dispose();
+    }
+
+    const nodeCount = Math.max(1, this.nodes.length);
+    this.stardustTexWidth = 1;
+    while (this.stardustTexWidth < nodeCount) this.stardustTexWidth *= 2;
+    this.stardustNodeData = new Float32Array(this.stardustTexWidth * 4 * 4);
+    this.stardustNodeTex = new THREE.DataTexture(
+      this.stardustNodeData,
+      this.stardustTexWidth,
+      4,
+      THREE.RGBAFormat,
+      THREE.FloatType
+    );
+    this.stardustNodeTex.magFilter = THREE.NearestFilter;
+    this.stardustNodeTex.minFilter = THREE.NearestFilter;
+    this.stardustNodeTex.flipY = false;
+    this.stardustNodeTex.generateMipmaps = false;
+
+    const total = this.nodes.length * STARDUST_COUNT;
+    const dummyPos = new Float32Array(total * 3);
+    const nodeIdxAttr = new Float32Array(total);
+    const targetXYAttr = new Float32Array(total * 2);
+    const cloudOffAttr = new Float32Array(total * 3);
+    const colorAttr = new Float32Array(total * 3);
+    const swirlAttr = new Float32Array(total * 3);
+    const weightAttr = new Float32Array(total);
+
+    for (let nIdx = 0; nIdx < this.nodes.length; nIdx++) {
+      const node = this.nodes[nIdx];
+      node.stardustSlot = nIdx;
+      const rng = mulberry32(node.seedHash + 3313);
+      const base = nIdx * STARDUST_COUNT;
+
+      for (let row = 0; row < STARDUST_ROWS; row++) {
+        for (let col = 0; col < STARDUST_COLS; col++) {
+          const k = row * STARDUST_COLS + col;
+          const p = base + k;
+          nodeIdxAttr[p] = nIdx;
+
+          // Target pixel location on 3.2 x 4.8 cover face
+          const u = (col + 0.5) / STARDUST_COLS - 0.5;
+          const v = 0.5 - (row + 0.5) / STARDUST_ROWS;
+          targetXYAttr[p * 2] = u * 3.16;
+          targetXYAttr[p * 2 + 1] = v * 4.74;
+
+          // Swirling 3D stardust orbital cloud around central anchor node
+          const theta = rng() * Math.PI * 2;
+          const phi = Math.acos(2 * rng() - 1);
+          const rad = node.kind === 'stack' ? 0.9 + rng() * 3.1 : 0.45 + Math.pow(rng(), 0.72) * 2.25;
+          cloudOffAttr[p * 3] = rad * Math.sin(phi) * Math.cos(theta);
+          cloudOffAttr[p * 3 + 1] = rad * Math.sin(phi) * Math.sin(theta) * 0.82;
+          cloudOffAttr[p * 3 + 2] = rad * Math.cos(phi);
+
+          swirlAttr[p * 3] = rng(); // staggered morph delay
+          swirlAttr[p * 3 + 1] = (0.14 + rng() * 0.24) * (k % 2 === 0 ? 1 : -1);
+          swirlAttr[p * 3 + 2] = 0.6 + rng() * 0.9; // size variance
+
+          if (node.stardustSample) {
+            colorAttr[p * 3] = node.stardustSample.colors[k * 3];
+            colorAttr[p * 3 + 1] = node.stardustSample.colors[k * 3 + 1];
+            colorAttr[p * 3 + 2] = node.stardustSample.colors[k * 3 + 2];
+            weightAttr[p] = node.stardustSample.weights[k];
+          } else {
+            colorAttr[p * 3] = 0.7;
+            colorAttr[p * 3 + 1] = 0.65;
+            colorAttr[p * 3 + 2] = 0.55;
+            weightAttr[p] = 1.0;
+          }
+        }
+      }
+    }
+
+    this.stardustColorAttr = new THREE.BufferAttribute(colorAttr, 3);
+    this.stardustWeightAttr = new THREE.BufferAttribute(weightAttr, 1);
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(dummyPos, 3));
+    geo.setAttribute('aNodeIndex', new THREE.BufferAttribute(nodeIdxAttr, 1));
+    geo.setAttribute('aTargetXY', new THREE.BufferAttribute(targetXYAttr, 2));
+    geo.setAttribute('aCloudOffset', new THREE.BufferAttribute(cloudOffAttr, 3));
+    geo.setAttribute('aColor', this.stardustColorAttr);
+    geo.setAttribute('aSwirl', new THREE.BufferAttribute(swirlAttr, 3));
+    geo.setAttribute('aWeight', this.stardustWeightAttr);
+
+    const mat = new THREE.ShaderMaterial({
+      vertexShader: STARDUST_VERTEX_SHADER,
+      fragmentShader: STARDUST_FRAGMENT_SHADER,
+      uniforms: {
+        uNodeTex: { value: this.stardustNodeTex },
+        uTexWidth: { value: this.stardustTexWidth },
+        uTime: { value: 0 },
+      },
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+
+    this.stardustPoints = new THREE.Points(geo, mat);
+    this.stardustPoints.frustumCulled = false;
+    this.stardustPoints.renderOrder = 320;
+    this.scene.add(this.stardustPoints);
+  }
+
+  private writeNodeStardustColors(node: SceneNode) {
+    if (!this.stardustColorAttr || !this.stardustWeightAttr || !node.stardustSample) return;
+    if (node.stardustSlot < 0 || node.stardustSlot >= this.nodes.length) return;
+    const base = node.stardustSlot * STARDUST_COUNT;
+    const cArr = this.stardustColorAttr.array as Float32Array;
+    const wArr = this.stardustWeightAttr.array as Float32Array;
+    if (base + STARDUST_COUNT > wArr.length) return;
+    for (let k = 0; k < STARDUST_COUNT; k++) {
+      cArr[(base + k) * 3] = node.stardustSample.colors[k * 3];
+      cArr[(base + k) * 3 + 1] = node.stardustSample.colors[k * 3 + 1];
+      cArr[(base + k) * 3 + 2] = node.stardustSample.colors[k * 3 + 2];
+      wArr[base + k] = node.stardustSample.weights[k];
+    }
+    this.stardustColorAttr.needsUpdate = true;
+    this.stardustWeightAttr.needsUpdate = true;
+  }
+
+  public triggerCoverDissolve(bookId: string) {
+    const key = `book:${bookId}`;
+    const node = this.nodes.find((n) => n.key === key);
+    if (node) {
+      node.dissolveTimer = 1.9;
+    }
+  }
+
+  private rebuildProximityMesh() {
+    if (this.meshLines) {
+      this.scene.remove(this.meshLines);
+      this.meshLines.geometry.dispose();
+      this.meshLines.material.dispose();
+    }
+
+    const k = 3;
+    const edgeSet = new Set<string>();
+    const edges: Array<[number, number]> = [];
+    const maxEdgeDist = 23.0;
+
+    for (let i = 0; i < this.nodes.length; i++) {
+      const pi = this.nodes[i].targetPos;
+      const dists: Array<{ j: number; d: number }> = [];
+      for (let j = 0; j < this.nodes.length; j++) {
+        if (i === j) continue;
+        const d = pi.distanceTo(this.nodes[j].targetPos);
+        if (d <= maxEdgeDist) dists.push({ j, d });
+      }
+      dists.sort((a, b) => a.d - b.d);
+      for (let m = 0; m < Math.min(k, dists.length); m++) {
+        const j = dists[m].j;
+        const a = Math.min(i, j);
+        const b = Math.max(i, j);
+        const key = `${a}:${b}`;
+        if (!edgeSet.has(key)) {
+          edgeSet.add(key);
+          edges.push([a, b]);
+        }
+      }
+    }
+
+    this.meshEdges = edges;
+    const vertCount = edges.length * 2;
+    const positions = new Float32Array(vertCount * 3);
+    const colors = new Float32Array(vertCount * 3);
+    const alphas = new Float32Array(vertCount);
+
+    this.meshPosAttr = new THREE.BufferAttribute(positions, 3);
+    this.meshColorAttr = new THREE.BufferAttribute(colors, 3);
+    this.meshAlphaAttr = new THREE.BufferAttribute(alphas, 1);
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', this.meshPosAttr);
+    geo.setAttribute('aColor', this.meshColorAttr);
+    geo.setAttribute('aAlpha', this.meshAlphaAttr);
+
+    const mat = new THREE.ShaderMaterial({
+      vertexShader: MESH_VERTEX_SHADER,
+      fragmentShader: MESH_FRAGMENT_SHADER,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+
+    this.meshLines = new THREE.LineSegments(geo, mat);
+    this.meshLines.frustumCulled = false;
+    this.scene.add(this.meshLines);
+  }
+
+  public setLayoutMode(mode: LayoutMode) {
+    if (this.layoutMode === mode) return;
+    this.layoutMode = mode;
+    for (const node of this.nodes) {
+      node.startPos.copy(node.pos);
+      node.targetPos.copy(node.layouts[mode]);
+    }
+    this.layoutLerpT = 0;
+    this.rebuildProximityMesh();
+  }
+
+  public setFocusRadius(radius: number) {
+    this.focusRadius = Math.max(6, Math.min(26, radius));
+    this.emitFocusInfo();
+  }
+
+  public setSearchMatches(keys: Set<string> | null) {
+    this.matchedKeys = keys;
+  }
+
+  public setSelectedEntity(entity: SelectedEntity) {
+    if (!entity) {
+      this.selectedNodeIndex = null;
+      this.inspectorOpen = false;
+      return;
+    }
+    const key = `${entity.kind}:${entity.id}`;
+    const idx = this.nodes.findIndex((n) => n.key === key);
+    this.selectedNodeIndex = idx >= 0 ? idx : null;
+    this.inspectorOpen = idx >= 0;
+  }
+
+  public focusEntity(kind: 'book' | 'stack', id: string, openOffset = true) {
+    const key = `${kind}:${id}`;
+    const idx = this.nodes.findIndex((n) => n.key === key);
+    if (idx < 0) return;
+    this.focusedNodeIndex = idx;
+    const p = this.nodes[idx].targetPos;
+    if (openOffset) {
+      const dir = this.camera.position.clone().sub(this.controls.target).normalize();
+      if (dir.lengthSq() < 0.01) dir.set(0, 0.12, 1).normalize();
+      const dist = Math.max(18, this.focusRadius * 2.15);
+      // Offset camera target slightly right when inspector is open so the hero sits cleanly centered in open canvas
+      const rightOffset = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion).multiplyScalar(this.inspectorOpen ? 3.2 : 0);
+      this.camGoalTarget = p.clone().add(rightOffset);
+      this.camGoalPos = this.camGoalTarget.clone().addScaledVector(dir, dist);
+    }
+    this.emitFocusInfo();
+  }
+
+  public resetView() {
+    this.focusedNodeIndex = null;
+    this.selectedNodeIndex = null;
+    this.camGoalTarget = new THREE.Vector3(0, 0, 0);
+    this.camGoalPos = DEFAULT_CAMERA_POS.clone();
+    this.emitFocusInfo();
+  }
+
+  private emitFocusInfo() {
+    if (this.focusedNodeIndex === null || !this.nodes[this.focusedNodeIndex]) {
+      this.callbacks.onFocusChange(null);
+      return;
+    }
+    const anchor = this.nodes[this.focusedNodeIndex];
+    let nearbyCount = 0;
+    for (const n of this.nodes) {
+      if (n.targetPos.distanceTo(anchor.targetPos) <= this.focusRadius) nearbyCount++;
+    }
+    this.callbacks.onFocusChange({ kind: anchor.kind, id: anchor.id, nearbyCount });
+  }
+
+  private bindEvents() {
+    const el = this.renderer.domElement;
+    el.addEventListener('pointermove', this.onPointerMove);
+    el.addEventListener('pointerdown', this.onPointerDown);
+    el.addEventListener('pointerup', this.onPointerUp);
+    el.addEventListener('dblclick', this.onDoubleClick);
+    el.addEventListener('pointerleave', this.onPointerLeave);
+  }
+
+  private onPointerMove = (e: PointerEvent) => {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointerScreen.x = e.clientX - rect.left;
+    this.pointerScreen.y = e.clientY - rect.top;
+    this.pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+
+    const hitIdx = this.pickNode();
+    this.hoveredNodeIndex = hitIdx;
+    this.renderer.domElement.style.cursor = hitIdx !== null ? 'pointer' : 'grab';
+    if (hitIdx !== null && hitIdx !== this.selectedNodeIndex) {
+      const n = this.nodes[hitIdx];
+      this.callbacks.onHover({
+        kind: n.kind,
+        id: n.id,
+        title: n.title,
+        subtitle: n.subtitle,
+        badge: n.badge,
+        x: e.clientX,
+        y: e.clientY,
+        color: n.palette[0] || '#D4A359',
+      });
+    } else {
+      this.callbacks.onHover(null);
+    }
+  };
+
+  private onPointerLeave = () => {
+    this.hoveredNodeIndex = null;
+    this.callbacks.onHover(null);
+  };
+
+  private onPointerDown = (e: PointerEvent) => {
+    this.pointerDownPos.x = e.clientX;
+    this.pointerDownPos.y = e.clientY;
+  };
+
+  private onPointerUp = (e: PointerEvent) => {
+    if (this.introState !== 'done') return;
+    const moveDist = Math.hypot(e.clientX - this.pointerDownPos.x, e.clientY - this.pointerDownPos.y);
+    if (moveDist > 6) return; // Ignore orbit drags
+
+    const hitIdx = this.pickNode();
+    if (hitIdx === null) return;
+    const node = this.nodes[hitIdx];
+    const alreadyFocused = this.focusedNodeIndex === hitIdx;
+    const coverVisible = node.coverAlpha > 0.45;
+
+    if (alreadyFocused || coverVisible) {
+      // Clicking an unfolded cover or the already-anchored node opens the Inspector Drawer & centers hero nicely
+      this.selectedNodeIndex = hitIdx;
+      this.inspectorOpen = true;
+      this.focusEntity(node.kind, node.id, true);
+      this.callbacks.onHover(null);
+      this.callbacks.onSelect({ kind: node.kind, id: node.id });
+    } else {
+      // First click anchors focus and unfolds covers around it
+      this.focusEntity(node.kind, node.id, true);
+    }
+  };
+
+  private onDoubleClick = () => {
+    const hitIdx = this.pickNode();
+    if (hitIdx === null) {
+      this.resetView();
+    }
+  };
+
+  private pickNode(): number | null {
+    // 1. Raycast visible unfolded cover planes first so clicking an exact cover feels crisp
+    const visibleCovers = this.nodes
+      .map((n, idx) => ({ mesh: n.coverMesh, idx, visible: n.coverGroup.visible && n.coverAlpha > 0.25 }))
+      .filter((x) => x.visible);
+
+    if (visibleCovers.length > 0) {
+      this.raycaster.setFromCamera(this.pointer, this.camera);
+      const hits = this.raycaster.intersectObjects(visibleCovers.map((v) => v.mesh), false);
+      if (hits.length > 0) {
+        const hitMesh = hits[0].object;
+        const found = visibleCovers.find((v) => v.mesh === hitMesh);
+        if (found) return found.idx;
+      }
+    }
+
+    // 2. Padded screen-space picking for distant micro-cluster splats
+    const width = this.renderer.domElement.clientWidth;
+    const height = this.renderer.domElement.clientHeight;
+    let bestIdx: number | null = null;
+    let bestScore = 30; // 30px generous screen-space pick radius
+
+    for (let i = 0; i < this.nodes.length; i++) {
+      const node = this.nodes[i];
+      if (this.matchedKeys && !this.matchedKeys.has(node.key)) continue;
+      this.tempVec.copy(node.pos).project(this.camera);
+      if (this.tempVec.z < -1 || this.tempVec.z > 1) continue;
+      const sx = (this.tempVec.x * 0.5 + 0.5) * width;
+      const sy = (-this.tempVec.y * 0.5 + 0.5) * height;
+      const d = Math.hypot(sx - this.pointerScreen.x, sy - this.pointerScreen.y);
+      const pad = node.kind === 'stack' ? 0.72 : 1.0;
+      if (d * pad < bestScore) {
+        bestScore = d * pad;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  private handleResize() {
+    if (this.destroyed) return;
+    const width = Math.max(this.container.clientWidth, 1);
+    const height = Math.max(this.container.clientHeight, 1);
+    this.camera.aspect = width / height;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(width, height);
+    this.composer.setSize(width, height);
+    this.bloomPass.setSize(width, height);
+  }
+
+  private animate = () => {
+    if (this.destroyed) return;
+    this.rafId = requestAnimationFrame(this.animate);
+
+    const dt = Math.min(this.clock.getDelta(), 0.05);
+    this.elapsed += dt;
+
+    // Smooth layout transition (when not in brain intro / supernova explosion)
+    if (this.introState === 'brain') {
+      this.brainGroup.visible = true;
+      this.brainScale = 1.0 + Math.sin(this.elapsed * 1.6) * 0.014;
+      this.brainGroup.scale.setScalar(this.brainScale);
+      for (const n of this.nodes) {
+        const bp = this.brainPosMap.get(n.key);
+        if (bp) {
+          n.pos.lerp(bp, 1 - Math.exp(-dt * 4));
+        }
+      }
+      if (this.brainShellPoints) {
+        const aAttr = this.brainShellPoints.geometry.getAttribute('aAlpha') as THREE.BufferAttribute;
+        const arr = aAttr.array as Float32Array;
+        for (let i = 0; i < arr.length; i++) {
+          arr[i] = 0.24 + 0.34 * Math.pow(0.5 + 0.5 * Math.sin(this.elapsed * 2.4 + i * 0.37), 2);
+        }
+        aAttr.needsUpdate = true;
+      }
+      if (this.brainShellLines) {
+        const aAttr = this.brainShellLines.geometry.getAttribute('aAlpha') as THREE.BufferAttribute;
+        const arr = aAttr.array as Float32Array;
+        for (let i = 0; i < arr.length; i += 2) {
+          const pulse = 0.14 + 0.38 * Math.pow(0.5 + 0.5 * Math.sin(this.elapsed * 2.9 + i * 0.19), 6);
+          arr[i] = pulse;
+          arr[i + 1] = pulse;
+        }
+        aAttr.needsUpdate = true;
+      }
+      this.bloomPass.strength = 0.30 + Math.sin(this.elapsed * 1.8) * 0.04;
+    } else if (this.introState === 'exploding') {
+      this.explodeTime += this.reducedMotion ? dt * 3.2 : dt;
+      const t = this.explodeTime;
+
+      // Phase 1 (0 -> 0.28s): Synaptic charge contraction
+      if (t < 0.28) {
+        const charge = t / 0.28;
+        const contract = 1.0 - charge * 0.16;
+        this.brainGroup.scale.setScalar(contract);
+        for (const n of this.nodes) {
+          const bp = this.brainPosMap.get(n.key);
+          if (bp) n.pos.copy(bp).multiplyScalar(contract);
+        }
+        this.bloomPass.strength = 0.58 + charge * 0.55;
+      } else {
+        // Phase 2 & 3 (0.28 -> 2.35s): Supernova burst -> ease-out-expo settle into Oort cloud!
+        const bt = Math.min(1, (t - 0.28) / 2.05);
+        const settleEase = bt === 1 ? 1 : 1 - Math.pow(2, -7.2 * bt);
+        const burstArc = Math.sin(Math.min(1, bt * 2.2) * Math.PI) * (1 - bt);
+
+        // Expand supernova shockwave ring
+        this.shockwaveRing.quaternion.copy(this.camera.quaternion);
+        this.shockwaveRing.scale.setScalar(2 + bt * 68);
+        this.shockwaveRing.material.opacity = Math.max(0, (1 - bt * 1.45) * 0.85);
+
+        // Blast & dissolve brain cortical wireframe shell
+        this.brainGroup.scale.setScalar(0.84 + bt * 3.8);
+        if (this.brainShellPoints) {
+          const aAttr = this.brainShellPoints.geometry.getAttribute('aAlpha') as THREE.BufferAttribute;
+          const arr = aAttr.array as Float32Array;
+          const fade = Math.max(0, 1 - bt * 2.2);
+          for (let i = 0; i < arr.length; i++) arr[i] = fade * 0.9;
+          aAttr.needsUpdate = true;
+        }
+        if (this.brainShellLines) {
+          const aAttr = this.brainShellLines.geometry.getAttribute('aAlpha') as THREE.BufferAttribute;
+          const arr = aAttr.array as Float32Array;
+          const fade = Math.max(0, 1 - bt * 2.6);
+          for (let i = 0; i < arr.length; i++) arr[i] = fade * 0.5;
+          aAttr.needsUpdate = true;
+        }
+
+        for (const n of this.nodes) {
+          const bp = this.brainPosMap.get(n.key) || n.targetPos;
+          const dir = bp.clone().normalize();
+          if (dir.lengthSq() < 0.01) dir.set(1, 0, 0);
+          n.pos.lerpVectors(bp, n.targetPos, settleEase).addScaledVector(dir, burstArc * 26.0);
+        }
+
+        this.bloomPass.strength = 0.42 + Math.max(0, (1 - bt * 1.7) * 0.65);
+
+        if (bt >= 1) {
+          this.introState = 'done';
+          this.brainGroup.visible = false;
+          this.shockwaveRing.material.opacity = 0;
+          this.bloomPass.strength = 0.42;
+          this.callbacks.onIntroComplete?.();
+        }
+      }
+    } else if (this.layoutLerpT < 1) {
+      this.layoutLerpT = Math.min(1, this.layoutLerpT + (this.reducedMotion ? 1 : dt * 1.15));
+      const e = 1 - Math.pow(1 - this.layoutLerpT, 3);
+      for (const n of this.nodes) {
+        n.pos.lerpVectors(n.startPos, n.targetPos, e);
+      }
+    }
+
+    // Gentle idle orbital drift when unfocused or during brain intro
+    if (!this.reducedMotion && ((this.introState === 'brain' && !this.camGoalPos) || (this.focusedNodeIndex === null && !this.camGoalPos))) {
+      this.controls.autoRotate = true;
+      this.controls.autoRotateSpeed = this.introState === 'brain' ? 0.52 : 0.28;
+    } else {
+      this.controls.autoRotate = false;
+    }
+
+    // Smooth camera glide on click-to-anchor / reset / search warp
+    if (this.camGoalPos && this.camGoalTarget) {
+      const k = this.reducedMotion ? 1 : 1 - Math.exp(-dt * 4.5);
+      this.camera.position.lerp(this.camGoalPos, k);
+      this.controls.target.lerp(this.camGoalTarget, k);
+      if (this.camera.position.distanceTo(this.camGoalPos) < 0.08) {
+        this.camGoalPos = null;
+        this.camGoalTarget = null;
+      }
+    }
+
+    this.controls.update();
+
+    const anchorNode = this.focusedNodeIndex !== null ? this.nodes[this.focusedNodeIndex] : null;
+    const heroIndex =
+      this.selectedNodeIndex !== null && this.nodes[this.selectedNodeIndex]
+        ? this.selectedNodeIndex
+        : this.focusedNodeIndex;
+    const heroNode = heroIndex !== null ? this.nodes[heroIndex] : null;
+    const rInner = this.focusRadius;
+    const rOuter = this.focusRadius * 1.48;
+
+    // Camera orthonormal basis for bringing covers forward & fanning overlapping neighbors apart
+    this.camRight.set(1, 0, 0).applyQuaternion(this.camera.quaternion).normalize();
+    this.camUp.set(0, 1, 0).applyQuaternion(this.camera.quaternion).normalize();
+    this.camForward.set(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+
+    // Update razor-thin focus ring billboard
+    if (anchorNode) {
+      this.focusRing.position.copy(anchorNode.pos);
+      this.focusRing.quaternion.copy(this.camera.quaternion);
+      this.focusRing.scale.setScalar(rInner * 0.96);
+      this.focusRing.material.opacity = 0.16 + Math.sin(this.elapsed * 1.8) * 0.03;
+    } else {
+      this.focusRing.material.opacity *= 0.9;
+    }
+
+    // 1. Compute target cover visibility & dimming factors
+    const revealedIndices: number[] = [];
+    for (let i = 0; i < this.nodes.length; i++) {
+      const node = this.nodes[i];
+      const isHero = i === heroIndex;
+      const isMatch = !this.matchedKeys || this.matchedKeys.has(node.key);
+      node.targetOpacity = isHero || isMatch ? 1 : 0.12;
+      node.currentDim += (node.targetOpacity - node.currentDim) * (1 - Math.exp(-dt * 7));
+
+      let reveal = 0;
+      if (isHero) {
+        reveal = 1;
+      } else if (node.dissolveTimer > 0) {
+        // Post-fetch dissolve choreography: briefly flash cover (1.9 -> 1.15), then dissolve into stardust!
+        node.dissolveTimer = Math.max(0, node.dissolveTimer - dt);
+        reveal = node.dissolveTimer > 1.15 ? 1.0 : node.dissolveTimer / 1.15;
+      } else if (anchorNode) {
+        const d = node.pos.distanceTo(anchorNode.pos);
+        reveal = 1 - smoothstep(rInner * 0.85, rOuter, d);
+      } else if (this.matchedKeys && this.matchedKeys.has(node.key) && this.matchedKeys.size <= 5) {
+        reveal = 0.92;
+      }
+
+      const targetCoverAlpha = reveal * node.currentDim;
+      node.coverAlpha += (targetCoverAlpha - node.coverAlpha) * (1 - Math.exp(-dt * (node.dissolveTimer > 0 ? 7.5 : 8.5)));
+      // Smoothly drive GPU stardust morph (0=orbiting stardust cloud, 1=assembled cover)
+      const morphSpeed = this.reducedMotion ? 10 : reveal > node.morphProgress ? 1.9 : 2.3;
+      node.morphProgress += (reveal - node.morphProgress) * (1 - Math.exp(-dt * morphSpeed));
+      if (node.dissolveTimer > 0 && !isHero && !anchorNode) {
+        node.dissolveTimer = Math.max(0, node.dissolveTimer - 0);
+      }
+      node.targetSpread.set(0, 0, 0);
+
+      if (node.coverAlpha > 0.02) revealedIndices.push(i);
+    }
+
+    // 2. Anti-overlap camera-plane fan/spread so neighbors form a breathable halo around the hero cover
+    if (heroNode && revealedIndices.length > 1) {
+      const neighborPos2D: Array<{ idx: number; x: number; y: number }> = [];
+      for (const idx of revealedIndices) {
+        if (idx === heroIndex) continue;
+        const n = this.nodes[idx];
+        this.tempVec.subVectors(n.pos, heroNode.pos);
+        let x = this.tempVec.dot(this.camRight);
+        let y = this.tempVec.dot(this.camUp);
+        const dist2 = Math.hypot(x, y);
+        const minHeroClearance = 5.4;
+        if (dist2 < minHeroClearance) {
+          if (dist2 < 0.05) {
+            const ang = (n.seedHash % 360) * (Math.PI / 180);
+            x = Math.cos(ang) * 0.1;
+            y = Math.sin(ang) * 0.1;
+          }
+          const scale = (minHeroClearance - Math.max(dist2, 0.05)) / Math.max(dist2, 0.05);
+          n.targetSpread.addScaledVector(this.camRight, x * scale);
+          n.targetSpread.addScaledVector(this.camUp, y * scale);
+          x += x * scale;
+          y += y * scale;
+        }
+        neighborPos2D.push({ idx, x, y });
+      }
+      // Two light neighbor-vs-neighbor separation passes in camera XY
+      const minPairX = 3.85;
+      const minPairY = 5.25;
+      for (let pass = 0; pass < 2; pass++) {
+        for (let a = 0; a < neighborPos2D.length; a++) {
+          for (let b = a + 1; b < neighborPos2D.length; b++) {
+            const pa = neighborPos2D[a];
+            const pb = neighborPos2D[b];
+            const dx = pb.x - pa.x;
+            const dy = pb.y - pa.y;
+            if (Math.abs(dx) < minPairX && Math.abs(dy) < minPairY) {
+              const pushX = (minPairX - Math.abs(dx)) * 0.24 * (dx >= 0 ? 1 : -1);
+              const pushY = (minPairY - Math.abs(dy)) * 0.16 * (dy >= 0 ? 1 : -1);
+              pa.x -= pushX;
+              pb.x += pushX;
+              pa.y -= pushY;
+              pb.y += pushY;
+              this.nodes[pa.idx].targetSpread.addScaledVector(this.camRight, -pushX);
+              this.nodes[pa.idx].targetSpread.addScaledVector(this.camUp, -pushY);
+              this.nodes[pb.idx].targetSpread.addScaledVector(this.camRight, pushX);
+              this.nodes[pb.idx].targetSpread.addScaledVector(this.camUp, pushY);
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Apply eased bring-forward animation, slight 3D editorial rotation, shadow, and renderOrder
+    for (let i = 0; i < this.nodes.length; i++) {
+      const node = this.nodes[i];
+      const isHero = i === heroIndex;
+      const isHovered = this.hoveredNodeIndex === i;
+
+      // Linear progress clamped [0,1], then eased with ease-out cubic for silky arrival
+      const bringTarget = isHero ? 1 : 0;
+      const bringSpeed = this.reducedMotion ? 10 : isHero ? 2.5 : 3.4;
+      node.bringProgress += Math.sign(bringTarget - node.bringProgress) * Math.min(Math.abs(bringTarget - node.bringProgress), dt * bringSpeed);
+      const heroEase = 1 - Math.pow(1 - node.bringProgress, 3);
+
+      const hoverTarget = isHovered && !isHero ? 1 : 0;
+      const hoverSpeed = this.reducedMotion ? 10 : 4.6;
+      node.hoverProgress += Math.sign(hoverTarget - node.hoverProgress) * Math.min(Math.abs(hoverTarget - node.hoverProgress), dt * hoverSpeed);
+      const hoverEase = 1 - Math.pow(1 - node.hoverProgress, 3);
+
+      const spreadK = this.reducedMotion ? 1 : 1 - Math.exp(-dt * 6.5);
+      node.spreadOffset.lerp(node.targetSpread, spreadK);
+
+      if (node.coverAlpha > 0.02) {
+        node.coverGroup.visible = true;
+        node.coverGroup.position.copy(node.pos).add(node.spreadOffset);
+
+        // Physically pull the hero/selected (or hovered) cover forward toward the camera
+        const pullForward = heroEase * 6.2 + hoverEase * 2.0;
+        node.coverGroup.position.addScaledVector(this.camForward, -pullForward);
+
+        // Subtle ease-out 3D tilt when coming forward (feels like lifting a real book off a shelf)
+        const swayY = !this.reducedMotion && isHero ? Math.sin(this.elapsed * 0.95) * 0.032 : 0;
+        const rotY = heroEase * (-0.17 + swayY) + (1 - heroEase) * hoverEase * -0.14;
+        const rotX = heroEase * 0.055 + hoverEase * 0.04;
+        const rotZ = heroEase * -0.015;
+        this.tiltEuler.set(rotX, rotY, rotZ, 'YXZ');
+        this.tiltQuat.setFromEuler(this.tiltEuler);
+        node.coverGroup.quaternion.copy(this.camera.quaternion).multiply(this.tiltQuat);
+
+        const baseScale = 0.48 + 0.52 * node.coverAlpha;
+        const scale = baseScale * (0.94 + heroEase * 0.42 + hoverEase * 0.16);
+        node.coverGroup.scale.setScalar(scale);
+
+        // Guarantee hero cover always renders cleanly above all overlapping neighbors
+        const elevateOnTop = heroEase > 0.12;
+        const hoverOnTop = !elevateOnTop && hoverEase > 0.18;
+        const baseOrder = elevateOnTop ? 300 : hoverOnTop ? 180 : 20;
+        node.coverShadow.renderOrder = baseOrder;
+        node.coverMesh.renderOrder = baseOrder + 1;
+        node.coverBorder.renderOrder = baseOrder + 2;
+
+        const forceNoDepth = elevateOnTop || hoverOnTop;
+        if (node.coverMesh.material.depthTest === forceNoDepth) {
+          node.coverMesh.material.depthTest = !forceNoDepth;
+          node.coverBorder.material.depthTest = !forceNoDepth;
+          node.coverShadow.material.depthTest = !forceNoDepth;
+        }
+        node.coverMesh.material.depthWrite = !forceNoDepth;
+
+        // Solid cover texture fades cleanly in once the stardust particles have converged into its silhouette!
+        const coverSolidAlpha = smoothstep(0.38, 0.88, node.morphProgress) * node.coverAlpha;
+        const neighborQuiet = heroNode && !isHero && !isHovered ? 0.84 : 1.0;
+        node.coverMesh.material.opacity = (node.isUnread ? 0.8 : node.isPlanned ? 0.86 : 0.99) * coverSolidAlpha * neighborQuiet;
+        node.coverShadow.material.opacity = (0.28 + heroEase * 0.58 + hoverEase * 0.25) * coverSolidAlpha;
+
+        // Animated status-based SDF border (hide on transparent fanned stack decks)
+        node.coverBorder.visible = node.kind !== 'stack';
+        node.coverBorder.material.uniforms.uTime.value = this.elapsed;
+        node.coverBorder.material.uniforms.uOpacity.value = coverSolidAlpha * neighborQuiet;
+        node.coverBorder.material.uniforms.uActive.value = isHero || isHovered ? 1.0 : 0.0;
+
+        // Write live transform & morph state into compact GPU DataTexture for stardust particle shader
+        if (this.stardustNodeData && i < this.stardustTexWidth) {
+          const w = this.stardustTexWidth;
+          const b0 = i * 4;
+          const b1 = (w + i) * 4;
+          const b2 = (w * 2 + i) * 4;
+          const b3 = (w * 3 + i) * 4;
+          this.stardustNodeData[b0] = node.coverGroup.position.x;
+          this.stardustNodeData[b0 + 1] = node.coverGroup.position.y;
+          this.stardustNodeData[b0 + 2] = node.coverGroup.position.z;
+          this.stardustNodeData[b0 + 3] = node.morphProgress;
+
+          this.tempVec.set(1, 0, 0).applyQuaternion(node.coverGroup.quaternion);
+          this.stardustNodeData[b1] = this.tempVec.x;
+          this.stardustNodeData[b1 + 1] = this.tempVec.y;
+          this.stardustNodeData[b1 + 2] = this.tempVec.z;
+          this.stardustNodeData[b1 + 3] = this.introState === 'brain' ? 0.0 : node.currentDim;
+
+          this.tempVec.set(0, 1, 0).applyQuaternion(node.coverGroup.quaternion);
+          this.stardustNodeData[b2] = this.tempVec.x;
+          this.stardustNodeData[b2 + 1] = this.tempVec.y;
+          this.stardustNodeData[b2 + 2] = this.tempVec.z;
+          this.stardustNodeData[b2 + 3] = scale;
+
+          this.tempVec.set(0, 0, 1).applyQuaternion(node.coverGroup.quaternion);
+          this.stardustNodeData[b3] = this.tempVec.x;
+          this.stardustNodeData[b3 + 1] = this.tempVec.y;
+          this.stardustNodeData[b3 + 2] = this.tempVec.z;
+          this.stardustNodeData[b3 + 3] = node.dissolveTimer > 0 ? Math.sin((node.dissolveTimer / 1.9) * Math.PI) : 0;
+        }
+      } else {
+        node.coverGroup.visible = false;
+        if (this.stardustNodeData && i < this.stardustTexWidth) {
+          const w = this.stardustTexWidth;
+          const b0 = i * 4;
+          const b1 = (w + i) * 4;
+          const b2 = (w * 2 + i) * 4;
+          const b3 = (w * 3 + i) * 4;
+          this.stardustNodeData[b0] = node.pos.x;
+          this.stardustNodeData[b0 + 1] = node.pos.y;
+          this.stardustNodeData[b0 + 2] = node.pos.z;
+          this.stardustNodeData[b0 + 3] = node.morphProgress;
+          this.stardustNodeData[b1] = this.camRight.x;
+          this.stardustNodeData[b1 + 1] = this.camRight.y;
+          this.stardustNodeData[b1 + 2] = this.camRight.z;
+          this.stardustNodeData[b1 + 3] = this.introState === 'brain' ? 0.0 : node.currentDim;
+          this.stardustNodeData[b2] = this.camUp.x;
+          this.stardustNodeData[b2 + 1] = this.camUp.y;
+          this.stardustNodeData[b2 + 2] = this.camUp.z;
+          this.stardustNodeData[b2 + 3] = 0.94;
+          this.stardustNodeData[b3] = -this.camForward.x;
+          this.stardustNodeData[b3 + 1] = -this.camForward.y;
+          this.stardustNodeData[b3 + 2] = -this.camForward.z;
+          this.stardustNodeData[b3 + 3] = 0;
+        }
+      }
+    }
+
+    if (this.stardustNodeTex && this.stardustPoints) {
+      this.stardustNodeTex.needsUpdate = true;
+      this.stardustPoints.material.uniforms.uTime.value = this.elapsed;
+    }
+
+    // Update instanced Gaussian splats
+    if (this.splatOffsetAttr && this.splatAlphaAttr && this.splatSizeAttr) {
+      const offArr = this.splatOffsetAttr.array as Float32Array;
+      const alphaArr = this.splatAlphaAttr.array as Float32Array;
+      const sizeArr = this.splatSizeAttr.array as Float32Array;
+
+      for (let i = 0; i < this.splatMeta.length; i++) {
+        const m = this.splatMeta[i];
+        const node = this.nodes[m.nodeIndex];
+        const isHovered = this.hoveredNodeIndex === m.nodeIndex;
+
+        if (!this.reducedMotion && m.orbitSpeed !== 0) {
+          const t = this.elapsed * m.orbitSpeed;
+          const ox = m.localOffset.x * Math.cos(t) - m.localOffset.z * Math.sin(t);
+          const oz = m.localOffset.x * Math.sin(t) + m.localOffset.z * Math.cos(t);
+          offArr[i * 3] = node.pos.x + ox;
+          offArr[i * 3 + 1] = node.pos.y + m.localOffset.y + Math.sin(t * 1.4) * 0.14;
+          offArr[i * 3 + 2] = node.pos.z + oz;
+        } else {
+          offArr[i * 3] = node.pos.x + m.localOffset.x;
+          offArr[i * 3 + 1] = node.pos.y + m.localOffset.y;
+          offArr[i * 3 + 2] = node.pos.z + m.localOffset.z;
+        }
+
+        // Cross-fade splats out cleanly as billboarded covers materialize, and hush tightly during brain intro so brain wireframe stays razor-sharp
+        const splatFade = 1 - smoothstep(0.12, 0.72, node.coverAlpha);
+        const introQuiet = this.introState === 'brain' ? 0.1 : 1.0;
+        const baseAlpha = m.isHalo
+          ? m.isStack
+            ? 0.14
+            : node.isUnread
+              ? 0.07
+              : 0.14
+          : m.isStack
+            ? 0.28
+            : node.isUnread
+              ? 0.22
+              : node.isMystery
+                ? 0.48
+                : anchorNode
+                  ? 0.30
+                  : 0.42;
+        alphaArr[i] = baseAlpha * splatFade * node.currentDim * introQuiet * (isHovered ? 1.28 : 1.0);
+        sizeArr[i] = m.baseSize * (isHovered ? 1.22 : 1.0) * (1 - node.coverAlpha * 0.35) * (this.introState === 'brain' ? 0.55 : 1.0);
+      }
+
+      this.splatOffsetAttr.needsUpdate = true;
+      this.splatAlphaAttr.needsUpdate = true;
+      this.splatSizeAttr.needsUpdate = true;
+    }
+
+    // Update glowing anchor dots — fade each center dot cleanly out when its cover unfolds or is focused
+    if (this.anchorDotPosAttr && this.anchorDotAlphaAttr && this.anchorDotSizeAttr) {
+      const dArr = this.anchorDotPosAttr.array as Float32Array;
+      const aArr = this.anchorDotAlphaAttr.array as Float32Array;
+      const sArr = this.anchorDotSizeAttr.array as Float32Array;
+      for (let i = 0; i < this.nodes.length; i++) {
+        const n = this.nodes[i];
+        dArr[i * 3] = n.pos.x;
+        dArr[i * 3 + 1] = n.pos.y;
+        dArr[i * 3 + 2] = n.pos.z;
+        const hideForCover = 1 - smoothstep(0.05, 0.42, n.coverAlpha);
+        const isHero = i === heroIndex;
+        aArr[i] = isHero ? 0 : hideForCover * n.currentDim * (this.introState === 'brain' ? 0.42 : n.isUnread ? 0.65 : 0.96);
+        sArr[i] = (this.introState === 'brain' ? 1.35 : n.kind === 'stack' ? 3.8 : n.isMystery ? 3.2 : 2.6) * (this.hoveredNodeIndex === i ? 1.35 : 1.0);
+      }
+      this.anchorDotPosAttr.needsUpdate = true;
+      this.anchorDotAlphaAttr.needsUpdate = true;
+      this.anchorDotSizeAttr.needsUpdate = true;
+    }
+
+    // Update proximity wireframe mesh
+    if (this.meshPosAttr && this.meshColorAttr && this.meshAlphaAttr) {
+      const pArr = this.meshPosAttr.array as Float32Array;
+      const cArr = this.meshColorAttr.array as Float32Array;
+      const aArr = this.meshAlphaAttr.array as Float32Array;
+
+      for (let e = 0; e < this.meshEdges.length; e++) {
+        const [ia, ib] = this.meshEdges[e];
+        const na = this.nodes[ia];
+        const nb = this.nodes[ib];
+        const vIdx = e * 6;
+        pArr[vIdx] = na.pos.x;
+        pArr[vIdx + 1] = na.pos.y;
+        pArr[vIdx + 2] = na.pos.z;
+        pArr[vIdx + 3] = nb.pos.x;
+        pArr[vIdx + 4] = nb.pos.y;
+        pArr[vIdx + 5] = nb.pos.z;
+
+        const dim = Math.min(na.currentDim, nb.currentDim);
+        let alpha = (this.introState === 'brain' ? 0.52 : anchorNode ? 0.18 : 0.42) * dim;
+        if (this.introState === 'brain') {
+          const pulse = Math.pow(0.5 + 0.5 * Math.sin(this.elapsed * 3.2 + e * 0.41), 4);
+          this.tempColor.copy(this.neuralCobalt).lerp(this.neuralCyan, 0.5 + pulse * 0.5);
+          if (na.pos.x * nb.pos.x < 0) this.tempColor.lerp(this.neuralGold, 0.55);
+          alpha = (0.28 + pulse * 0.58) * dim;
+        } else {
+          this.tempColor.copy(this.slateEdgeColor);
+        }
+
+        if (anchorNode && this.introState === 'done') {
+          const da = na.pos.distanceTo(anchorNode.pos);
+          const db = nb.pos.distanceTo(anchorNode.pos);
+          const near = Math.min(da, db);
+          const glow = 1 - smoothstep(rInner * 0.4, rOuter * 1.15, near);
+          if (glow > 0.01) {
+            this.tempColor.lerp(this.brassColor, glow * 0.85);
+            alpha = (0.18 + glow * 0.52) * dim;
+          }
+        }
+
+        cArr[vIdx] = this.tempColor.r;
+        cArr[vIdx + 1] = this.tempColor.g;
+        cArr[vIdx + 2] = this.tempColor.b;
+        cArr[vIdx + 3] = this.tempColor.r;
+        cArr[vIdx + 4] = this.tempColor.g;
+        cArr[vIdx + 5] = this.tempColor.b;
+
+        aArr[e * 2] = alpha;
+        aArr[e * 2 + 1] = alpha;
+      }
+
+      this.meshPosAttr.needsUpdate = true;
+      this.meshColorAttr.needsUpdate = true;
+      this.meshAlphaAttr.needsUpdate = true;
+    }
+
+    this.ambientPoints.rotation.y += this.reducedMotion ? 0 : dt * 0.008;
+    this.nebulaDome.material.uniforms.uTime.value = this.elapsed;
+
+    this.composer.render();
+  };
+
+  public destroy() {
+    this.destroyed = true;
+    cancelAnimationFrame(this.rafId);
+    this.resizeObserver.disconnect();
+    const el = this.renderer.domElement;
+    el.removeEventListener('pointermove', this.onPointerMove);
+    el.removeEventListener('pointerdown', this.onPointerDown);
+    el.removeEventListener('pointerup', this.onPointerUp);
+    el.removeEventListener('dblclick', this.onDoubleClick);
+    el.removeEventListener('pointerleave', this.onPointerLeave);
+    this.controls.dispose();
+    if (this.anchorDots) {
+      this.anchorDots.geometry.dispose();
+      this.anchorDots.material.dispose();
+    }
+    if (this.stardustPoints) {
+      this.stardustPoints.geometry.dispose();
+      this.stardustPoints.material.dispose();
+    }
+    if (this.stardustNodeTex) {
+      this.stardustNodeTex.dispose();
+    }
+    this.nebulaDome.geometry.dispose();
+    this.nebulaDome.material.dispose();
+    if (this.brainShellPoints) {
+      this.brainShellPoints.geometry.dispose();
+      this.brainShellPoints.material.dispose();
+    }
+    if (this.brainShellLines) {
+      this.brainShellLines.geometry.dispose();
+      this.brainShellLines.material.dispose();
+    }
+    this.shockwaveRing.geometry.dispose();
+    this.shockwaveRing.material.dispose();
+    this.composer.dispose();
+    this.sharedCoverGeo.dispose();
+    this.sharedShadowGeo.dispose();
+    this.sharedBorderGeo.dispose();
+    this.dotTexture.dispose();
+    this.shadowTexture.dispose();
+    this.renderer.dispose();
+    if (el.parentNode) el.parentNode.removeChild(el);
+  }
+}

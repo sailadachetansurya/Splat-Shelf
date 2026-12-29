@@ -1,0 +1,7 @@
+{
+  "name": "My Reading Nebula",
+  "tagline": "Personal cover-first 3D library",
+  "seedMode": "empty",
+  "port": 4173,
+  "host": "127.0.0.1"
+}
