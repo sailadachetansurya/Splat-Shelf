@@ -1,0 +1,16 @@
+[package]
+name = "splat-shelf"
+version = "0.1.0"
+description = "Cover-first 3D procedural Gaussian splat reading library"
+authors = ["SplatShelf"]
+edition = "2021"
+
+[lib]
+name = "splat_shelf_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }

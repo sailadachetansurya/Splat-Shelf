@@ -1,6 +1,6 @@
 <div align="center">
 
-# ✦ SplatShelf
+# SplatShelf
 
 **Your personal reading history, reborn as an interactive 3D Gaussian splat nebula.**
 
@@ -11,17 +11,19 @@
   <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB?style=for-the-badge&logo=react&logoColor=0B101B" />
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-5.8-3178C6?style=for-the-badge&logo=typescript&logoColor=white" />
   <img alt="Three.js" src="https://img.shields.io/badge/Three.js-WebGL2%20HDR-000000?style=for-the-badge&logo=threedotjs&logoColor=white" />
+  <img alt="Tauri" src="https://img.shields.io/badge/Tauri-v2%20Desktop-24C8DB?style=for-the-badge&logo=tauri&logoColor=0B101B" />
   <img alt="SQLite" src="https://img.shields.io/badge/SQLite-node%3Asqlite-0F80CC?style=for-the-badge&logo=sqlite&logoColor=white" />
-  <img alt="License" src="https://img.shields.io/badge/Local--First-Zero%20Cloud-D4A359?style=for-the-badge" />
+  <img alt="Local-First" src="https://img.shields.io/badge/Local--First-Zero%20Cloud-D4A359?style=for-the-badge" />
 </p>
 
 <p>
-  <a href="#-gallery">Gallery</a> •
-  <a href="#-features">Features</a> •
-  <a href="#-quick-start">Quick Start</a> •
-  <a href="#-self-host--make-your-own">Self-Host</a> •
-  <a href="#-controls--shortcuts">Controls</a> •
-  <a href="#-architecture">Architecture</a>
+  <a href="#gallery">Gallery</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#quick-start-web">Quick Start</a> ·
+  <a href="#desktop-app-tauri">Tauri Desktop</a> ·
+  <a href="#self-host--make-your-own">Self-Host</a> ·
+  <a href="#controls--shortcuts">Controls</a> ·
+  <a href="#architecture">Architecture</a>
 </p>
 
 ![SplatShelf — Relativistic Black Hole Intro](./docs/screenshots/hero-black-hole.png)
@@ -30,17 +32,19 @@
 
 ---
 
-## 🌌 What is SplatShelf?
+## What is SplatShelf?
 
-**SplatShelf** is a local-first, cover-first digital bookshelf that replaces boring spreadsheet trackers with a **3D procedural Gaussian splat cosmos**. It stores no EPUBs or PDFs — only **covers, reading status, metadata, series structure, and tip-of-my-tongue memory clues**.
+**SplatShelf** is a local-first, cover-first digital bookshelf that replaces flat spreadsheet trackers with a **3D procedural Gaussian splat cosmos**. It stores no EPUBs or PDFs — only **covers, reading status, metadata, series structure, and tip-of-my-tongue memory clues**.
 
 From afar, every book breathes as a **micro-cluster of elongated Gaussian splats** sampled from the dominant colors of its cover, connected into a subtle **proximity wireframe constellation**. Click a star cluster and the *K* nearest books glide forward as **pixel-sampled stardust coalesces into crisp floating covers** framed by status-colored borders.
+
+Runs as both a **local web app** and a **Tauri v2 desktop app** using the exact same frontend and backend codebase.
 
 > **Guiding principle:** *Make it exist, then make it better.* Zero accounts, zero cloud lock-in, zero native C++ backend dependencies.
 
 ---
 
-## 📸 Gallery
+## Gallery
 
 <table>
   <tr>
@@ -66,27 +70,28 @@ From afar, every book breathes as a **micro-cluster of elongated Gaussian splats
 
 ---
 
-## ✨ Features
+## Features
 
 | Category | What's Inside |
 | :--- | :--- |
-| 🕳️ **Black Hole Hero & Ignition** | Centered relativistic event horizon with domain-warped fBM **Doppler-beamed accretion disk**, thin photon ring, screen-space gravitational lensing, and **3 clickable HUD rings** (`Chaos` / `Clustered` / `Chromatic`). Clicking **Ignite galaxy** triggers a 5-phase volumetric explosion (`2.40 s`) with GPGPU sparks, eroded ember gas, tumbling PBR rock debris, fractured ring shards, trauma shake, and FOV punch — **zero expanding circle/ring shockwaves**. |
-| 🎨 **3D Gaussian Splat Galaxy** | Every book renders as an anisotropic micro-cluster of elongated splats colored from its cover artwork; **bulk childhood stacks** render as dense swirling knots of 26 splats. HDR `HalfFloat` selective bloom preserves vivid hues without clipping covers to white. |
-| 🪄 **Two-Pass Stardust Morphing** | Pixel-sampled cover particles (`14×20 = 280` points/book) visibly coalesce into the floating jacket before fading into solid cover artwork. The active hero runs in an isolated overlay pass so background stardust **never bleeds through** covers. |
-| 🧭 **3 Live Layout Modes** | Switch smoothly between **Chaos** (`#28E2FF`), **Clustered** (`#F2B95A`, series/author gravity), and **Chromatic** (`#4B8BFF`, hue/luminance nebula) via the bottom bar **or** the hero HUD rings. |
-| 🖼️ **Covers & Metadata** | Built-in **Open Library** (+ optional **Google Books**) cover & author checklist lookup with live SSE progress bar, edition cover picker, custom image upload, dominant palette extraction, and crisp procedural fallback covers offline. |
-| 🪪 **Multi-Instance Shelves** | Create blank shelves, clone your current shelf (including cached covers), or launch the 103-book demo seed — each completely isolated in its own SQLite database under `data/instances/<id>/`. |
-| ⚡ **Low-End Friendly** | Toggle **Reduce particles (home galaxy)** inside **Shelves & Instances** (`localStorage` persisted) for a quieter sky and faster frame rates without touching the landing black hole. Respects `prefers-reduced-motion` and caps `devicePixelRatio` at `2`. |
+| **Black Hole Hero & Ignition** | Centered relativistic event horizon with domain-warped fBM **Doppler-beamed accretion disk**, thin photon ring, screen-space gravitational lensing, and **3 clickable HUD rings** (`Chaos` / `Clustered` / `Chromatic`). Clicking **Ignite galaxy** triggers a 5-phase volumetric explosion (`2.40 s`) with GPGPU sparks, eroded ember gas, tumbling PBR rock debris, fractured ring shards, trauma shake, and FOV punch — zero expanding circle/ring shockwaves. |
+| **3D Gaussian Splat Galaxy** | Every book renders as an anisotropic micro-cluster of elongated splats colored from its cover artwork; **bulk childhood stacks** render as dense swirling knots of 26 splats. HDR `HalfFloat` selective bloom preserves vivid hues without clipping covers to white. |
+| **Two-Pass Stardust Morphing** | Pixel-sampled cover particles (`14×20 = 280` points/book) visibly coalesce into the floating jacket before fading into solid cover artwork. The active hero runs in an isolated overlay pass so background stardust **never bleeds through** covers. |
+| **Ambient Life & Physics** | Zero-G bubble-drift spring/repulsion physics with seeded idle float, cursor wake, traveling synaptic edge pulses, edge tension brightness, foreground parallax dust motes, slow nebula breathing, ±3.8° hero cover parallax tilt, and muted-by-default procedural Web Audio chimes. |
+| **3 Live Layout Modes** | Switch smoothly between **Chaos** (`#28E2FF`), **Clustered** (`#F2B95A`, series/author gravity), and **Chromatic** (`#4B8BFF`, hue/luminance nebula) via the bottom bar **or** the hero HUD rings. |
+| **Covers & Metadata** | Built-in **Open Library** (+ optional **Google Books**) cover & author checklist lookup with live SSE progress bar, edition cover picker, custom image upload, dominant palette extraction, and crisp procedural fallback covers offline. |
+| **Multi-Instance Shelves** | Create blank shelves, clone your current shelf (including cached covers), or launch the 103-book demo seed — each completely isolated in its own SQLite database under `data/instances/<id>/`. |
+| **Low-End Friendly** | Toggle **Reduce particles (home galaxy)** inside **Shelves & Instances** (`localStorage` persisted) for a quieter sky and faster frame rates without touching the landing black hole. Respects `prefers-reduced-motion` and caps `devicePixelRatio` at `2`. |
 
 ### Book Status Border Palette
 
 | Status | Visual Badge | Frame Style |
 | :--- | :--- | :--- |
-| **Read** | ![Read](https://img.shields.io/badge/-Read-D4A359?style=flat-square) | Antique brass solid frame with soft specular sweep |
+| **Read** | ![Read](https://img.shields.io/badge/-Read-D4A359?style=flat-square) | Antique brass solid frame with rare slow specular glint |
 | **Reading** | ![Reading](https://img.shields.io/badge/-Reading-38C794?style=flat-square) | Emerald-jade frame with traveling comet pulse |
 | **Unread** | ![Unread](https://img.shields.io/badge/-Unread-7490BD?style=flat-square) | Dashed cool-slate blueprint frame (ghosted slot) |
 | **Planned** | ![Planned](https://img.shields.io/badge/-Planned-B394FF?style=flat-square) | Dashed glowing iris-violet frame |
-| **Mystery** | ![Mystery](https://img.shields.io/badge/-Mystery-FABB47?style=flat-square) | Pulsing amber-gold compass frame for plot clues |
+| **Mystery** | ![Mystery](https://img.shields.io/badge/-Mystery-FABB47?style=flat-square) | Soft sonar-pulsing amber-gold compass frame for plot clues |
 
 ### Pre-Seeded Demo Library
 On first launch with `SEED_MODE=demo` (default), `data/splatshelf.db` auto-initializes with:
@@ -97,10 +102,10 @@ On first launch with `SEED_MODE=demo` (default), `data/splatshelf.db` auto-initi
 
 ---
 
-## 🚀 Quick Start
+## Quick Start (Web)
 
 ### Prerequisites
-- **Node.js `v24+`** (uses built-in `node:sqlite` `DatabaseSync` and native `fetch` — zero native addon builds needed!)
+- **Node.js `v24+`** (uses built-in `node:sqlite` `DatabaseSync` and native `fetch` — zero native addon builds needed)
 
 ### Run in Production Mode (Single Port)
 
@@ -108,7 +113,7 @@ On first launch with `SEED_MODE=demo` (default), `data/splatshelf.db` auto-initi
 # 1. Enter the project folder
 cd splat-shelf
 
-# 2. Install frontend dependencies
+# 2. Install dependencies
 npm install
 
 # 3. Typecheck & build the Vite bundle
@@ -134,7 +139,29 @@ npm run dev:client
 
 ---
 
-## 🐳 Self-Host & Make Your Own
+## Desktop App (Tauri)
+
+SplatShelf ships with a lightweight **Tauri v2** shell (`src-tauri/`) that reuses the **exact same** React/Three.js frontend (`dist/`) and Node 24 backend (`server/`). On launch, the shell spawns the local API server on `127.0.0.1:4173` (or reuses it if already running), opens a native WebView window, and cleanly shuts the server down on exit.
+
+### Prerequisites
+- **Node.js `v24+`** (must be available on `PATH`)
+- **Rust / Cargo** (stable toolchain) + platform WebView (WebView2 on Windows, pre-installed on Windows 11)
+
+### Run & Build
+
+```powershell
+# Run as a desktop app in development
+npm run tauri:dev
+
+# Package a native desktop installer (bundles dist/ and server/)
+npm run tauri:build
+```
+
+Packaged desktop builds store their writable SQLite database and cover cache inside your OS app-local data directory (via `DATA_DIR`).
+
+---
+
+## Self-Host & Make Your Own
 
 Anyone can spin up their own isolated **SplatShelf** in three ways:
 
@@ -169,7 +196,7 @@ Edit [`docker-compose.yml`](./docker-compose.yml) to customize `INSTANCE_NAME`, 
 
 ---
 
-## 🎮 Controls & Shortcuts
+## Controls & Shortcuts
 
 | Action | Input |
 | :--- | :--- |
@@ -180,26 +207,29 @@ Edit [`docker-compose.yml`](./docker-compose.yml) to customize `INSTANCE_NAME`, 
 | **Focus a Cluster** | Single-click any glowing star cluster (reveals *K* nearest neighbors) |
 | **Open Book Inspector** | Click a revealed book cover (edit metadata, swap/upload cover, change status, add memory clue) |
 | **Quick Search & Warp** | Press `/` (fuzzy searches titles, authors, series, tags & plot clues) |
+| **Ambient Audio Toggle** | Click the speaker icon in the bottom-right bar (muted by default) |
 | **Reset View / Close** | Press `Esc` or double-click empty space |
 | **Replay Intro** | Click the orbit icon button in the bottom-right bar |
 
 ---
 
-## 🏗️ Architecture
+## Architecture
 
 ```mermaid
 flowchart LR
-  subgraph Browser["Browser (React 19 + TypeScript + Vite)"]
+  subgraph Client["Shared Frontend (Web Browser or Tauri WebView)"]
     UI["HUD, Search, Modals & Inspector"]
     Scene["SplatScene.ts (Three.js WebGL2)"]
+    Ambient["ambientLife.ts (Bubble Physics, Pulses & Audio)"]
     Ignition["ignition/ (GPGPU Explosion + Black Hole + Refraction)"]
     Post["EffectComposer (HalfFloat HDR Bloom + Grain + ACES)"]
     UI <--> Scene
+    Scene --> Ambient
     Scene --> Ignition
     Scene --> Post
   end
 
-  subgraph Server["Local Backend (Node 24 · Zero External Deps)"]
+  subgraph Server["Shared Local Backend (Node 24 · Zero External Deps)"]
     API["server/index.js (HTTP + SSE Router)"]
     DB["server/db.js (node:sqlite + AsyncLocalStorage)"]
     Meta["server/metadata.js (Open Library + Google Books)"]
@@ -210,7 +240,7 @@ flowchart LR
     Meta --> Disk
   end
 
-  UI <-->|REST JSON + SSE + /covers/*| API
+  Client <-->|REST JSON + SSE + /covers/*| API
 ```
 
 ### Project Layout
@@ -225,6 +255,7 @@ splat-shelf/
 ├── src/
 │   ├── scene/
 │   │   ├── SplatScene.ts       # Main Three.js scene, splats, two-pass stardust & mesh
+│   │   ├── ambientLife.ts      # Bubble physics, edge pulses, dust motes & Web Audio
 │   │   ├── cosmicTextures.ts   # Procedural PBR maps (albedo/normal/rough/AO) & env map
 │   │   └── ignition/
 │   │       ├── IgnitionSystem.ts     # GPGPU ping-pong explosion, jets & ring shards
@@ -234,7 +265,9 @@ splat-shelf/
 │   ├── lib/              # API client, stardust sampler, cover generator, palette extractor
 │   ├── App.tsx           # State orchestration & HUD overlays
 │   └── styles.css        # Midnight Observatory glassmorphism theme
+├── src-tauri/            # Minimal Tauri v2 desktop wrapper reusing server/ & dist/
 ├── docs/screenshots/     # README preview captures
+├── ambient-life.md       # Living motion & physics specification
 ├── product.md            # Product vision & roadmap
 ├── Spec.md               # Technical architecture & API contract
 ├── Dockerfile            # Container image definition
@@ -243,12 +276,13 @@ splat-shelf/
 
 ---
 
-## 📚 Documentation & Further Reading
+## Documentation & Further Reading
 
 - [`product.md`](./product.md) — Product vision, seed breakdown & roadmap
 - [`Spec.md`](./Spec.md) — Technical spec, SQLite schema, REST API & shader details
+- [`ambient-life.md`](./ambient-life.md) — Bubble-drift physics, pulses & ambient-motion plan
 - [`handoff.md`](./handoff.md) — Engineering log, branch milestones & rendering guardrails
 
 <div align="center">
-  <sub>Built with ✦ Three.js · React 19 · Node 24 — <i>Make it exist, then make it better.</i></sub>
+  <sub>Built with Three.js · React 19 · Tauri v2 · Node 24 — <i>Make it exist, then make it better.</i></sub>
 </div>
