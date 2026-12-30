@@ -29,6 +29,12 @@ import {
 import { IGNITION_POST_SHADER } from './ignition/IgnitionPostPass';
 import { IGNITION_DURATION, IgnitionSystem, getIgnitionPhase } from './ignition/IgnitionSystem';
 import type { IgnitionRingSpec } from './ignition/IgnitionSystem';
+import {
+  AmbientAudioEngine,
+  EdgePulseSystem,
+  createForegroundDustMotes,
+  stepBubblePhysics,
+} from './ambientLife';
 
 function statusToCode(status: BookStatus | undefined): number {
   switch (status) {
@@ -62,6 +68,8 @@ interface SceneNode {
   pos: THREE.Vector3;
   startPos: THREE.Vector3;
   targetPos: THREE.Vector3;
+  vel: THREE.Vector3;
+  chimePlayed: boolean;
   layouts: Record<LayoutMode, THREE.Vector3>;
   splatStart: number;
   splatCount: number;
@@ -237,10 +245,11 @@ const BORDER_FRAGMENT_SHADER = /* glsl */ `
     float alpha = frameMask;
 
     if (uStatus < 0.5) {
-      // READ: unmistakable antique-brass frame with warm specular sweep when focused
-      float sheen = 0.85 + 0.15 * sin((perim - uTime * 0.12) * 6.2831853);
-      col = mix(vec3(0.70, 0.54, 0.34), vec3(0.96, 0.78, 0.44) * sheen, max(uActive, 0.45));
-      alpha *= mix(0.82, 1.0, uActive);
+      // READ: unmistakable antique-brass frame with a rare, slow sweeping specular glint
+      float sheen = 0.86 + 0.14 * sin((perim - uTime * 0.10) * 6.2831853);
+      float glint = pow(max(0.0, sin((perim - uTime * 0.065) * 6.2831853)), 22.0) * 0.42;
+      col = mix(vec3(0.70, 0.54, 0.34), vec3(0.96, 0.78, 0.44) * sheen, max(uActive, 0.45)) + vec3(1.0, 0.88, 0.62) * glint * max(uActive, 0.35);
+      alpha *= mix(0.82, 1.0, max(uActive, glint));
     } else if (uStatus < 1.5) {
       // READING: vivid emerald-jade frame with traveling comet pulse
       float comet = pow(0.5 + 0.5 * sin((perim - uTime * 0.24) * 6.2831853), 10.0);
@@ -258,11 +267,12 @@ const BORDER_FRAGMENT_SHADER = /* glsl */ `
       col = vec3(0.70, 0.58, 1.0) * (1.0 + uActive * 0.22);
       alpha *= dash * pulse * mix(0.82, 1.0, uActive);
     } else {
-      // MYSTERY: amber-gold pulsing compass frame
+      // MYSTERY: amber-gold sonar-like pulsing compass frame
       float ticks = 0.60 + 0.40 * smoothstep(0.45, 0.65, abs(sin(perim * 36.0)));
-      float pulse = 0.74 + 0.26 * sin(uTime * 2.6);
-      col = vec3(0.98, 0.75, 0.28) * (1.0 + pulse * 0.34);
-      alpha *= ticks * mix(0.86, 1.0, uActive);
+      float sonar = 0.5 + 0.5 * sin(uTime * 1.55);
+      float ringBreath = 0.72 + 0.28 * sonar;
+      col = vec3(0.98, 0.75, 0.28) * (0.95 + sonar * 0.36);
+      alpha *= ticks * ringBreath * mix(0.84, 1.0, max(uActive, sonar * 0.5));
     }
 
     gl_FragColor = vec4(col, alpha * uOpacity);
@@ -468,14 +478,16 @@ const NEBULA_DOME_FRAGMENT = /* glsl */ `
     float bandAxis = dot(d, normalize(vec3(0.28, 0.88, -0.38)));
     float band = exp(-bandAxis * bandAxis * 5.2);
 
-    float n1 = fbm(d * 2.7 + vec3(0.0, uTime * 0.004, 0.0));
-    float n2 = fbm(d * 5.4 + vec3(3.1, -1.7, 2.2));
+    // Slow ~45s drift & subtle warm/cool breathing across the nebula backdrop
+    float breathe = 0.5 + 0.5 * sin(uTime * 0.14);
+    float n1 = fbm(d * 2.7 + vec3(uTime * 0.0045, uTime * 0.006, -uTime * 0.003));
+    float n2 = fbm(d * 5.4 + vec3(3.1 - uTime * 0.005, -1.7, 2.2 + uTime * 0.004));
     float dust = smoothstep(0.32, 0.86, n1 * 0.65 + n2 * 0.45);
 
     vec3 baseSky = vec3(0.004, 0.006, 0.014);
-    vec3 indigoCloud = vec3(0.016, 0.026, 0.072);
-    vec3 tealMist = vec3(0.014, 0.048, 0.068);
-    vec3 amberCore = vec3(0.052, 0.028, 0.013);
+    vec3 indigoCloud = mix(vec3(0.014, 0.025, 0.068), vec3(0.020, 0.028, 0.078), breathe);
+    vec3 tealMist = mix(vec3(0.012, 0.044, 0.064), vec3(0.018, 0.056, 0.076), 1.0 - breathe);
+    vec3 amberCore = mix(vec3(0.046, 0.024, 0.011), vec3(0.062, 0.033, 0.016), breathe);
 
     vec3 col = baseSky;
     col += indigoCloud * dust * (0.45 + band * 0.95);
@@ -609,6 +621,17 @@ export class SplatScene {
   private kNeighborLinePosAttr: THREE.BufferAttribute;
   private coverGroupRoot = new THREE.Group();
   private ambientPoints: THREE.Points;
+  private foregroundDust: THREE.Points<THREE.BufferGeometry, THREE.PointsMaterial>;
+  private edgePulses: EdgePulseSystem;
+  private ambientAudio = new AmbientAudioEngine();
+  private cursorWorldPoint: THREE.Vector3 | null = null;
+  private cursorWakeEnergy = 0;
+  private cursorPlane = new THREE.Plane();
+  private cursorIntersect = new THREE.Vector3();
+  private pointerDragging = false;
+  private lastHoverSoundIdx: number | null = null;
+  private tiltSmoothX = 0;
+  private tiltSmoothY = 0;
 
   private layoutMode: LayoutMode = 'clustered';
   private layoutLerpT = 1;
@@ -764,15 +787,25 @@ export class SplatScene {
     this.controls.addEventListener('start', () => {
       this.camGoalPos = null;
       this.camGoalTarget = null;
+      this.pointerDragging = true;
+    });
+    this.controls.addEventListener('end', () => {
+      this.pointerDragging = false;
     });
 
     // Procedural soft circular dot & card drop-shadow textures
     this.dotTexture = this.createCircularDotTexture();
     this.shadowTexture = this.createCardShadowTexture();
 
-    // Subtle background archival dust layer
+    // Subtle background archival dust layer + sparse foreground parallax dust motes
     this.ambientPoints = this.createAmbientDust();
     this.scene.add(this.ambientPoints);
+    this.foregroundDust = createForegroundDustMotes(this.dotTexture);
+    this.scene.add(this.foregroundDust);
+
+    // Traveling synaptic light packets along proximity & K-nearest edges
+    this.edgePulses = new EdgePulseSystem();
+    this.scene.add(this.edgePulses.points);
 
     // Subtle 3D geodesic wireframe sphere sized dynamically around the K nearest neighbors
     this.focusSphere = new THREE.LineSegments(
@@ -1241,6 +1274,10 @@ export class SplatScene {
     this.reducedParticles = enabled;
   }
 
+  public setAmbientAudioEnabled(enabled: boolean) {
+    this.ambientAudio.setEnabled(enabled);
+  }
+
   public skipIgnition() {
     this.setSkipIntro(true);
   }
@@ -1625,6 +1662,8 @@ export class SplatScene {
           pos: this.introState === 'brain' ? (this.brainPosMap.get(it.key)?.clone() || targetPos.clone()) : targetPos.clone(),
           startPos: targetPos.clone(),
           targetPos,
+          vel: new THREE.Vector3(),
+          chimePlayed: false,
           layouts,
           splatStart: 0,
           splatCount: 0,
@@ -2315,7 +2354,24 @@ export class SplatScene {
       return;
     }
     const hitIdx = this.pickNode();
+    if (hitIdx !== null && hitIdx !== this.lastHoverSoundIdx) {
+      this.ambientAudio.playHoverTick();
+    }
+    this.lastHoverSoundIdx = hitIdx;
     this.hoveredNodeIndex = hitIdx;
+
+    // Update subtle cursor wake world point on camera-facing plane through controls target
+    if (!this.pointerDragging && this.introState === 'done' && !this.reducedMotion) {
+      this.camForward.set(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+      this.cursorPlane.setFromNormalAndCoplanarPoint(this.camForward, this.controls.target);
+      this.raycaster.setFromCamera(this.pointer, this.camera);
+      if (this.raycaster.ray.intersectPlane(this.cursorPlane, this.cursorIntersect)) {
+        if (!this.cursorWorldPoint) this.cursorWorldPoint = new THREE.Vector3();
+        this.cursorWorldPoint.copy(this.cursorIntersect);
+        this.cursorWakeEnergy = 1.0;
+      }
+    }
+
     this.renderer.domElement.style.cursor = hitIdx !== null ? 'pointer' : 'grab';
     if (hitIdx !== null && hitIdx !== this.selectedNodeIndex) {
       const n = this.nodes[hitIdx];
@@ -2336,6 +2392,8 @@ export class SplatScene {
 
   private onPointerLeave = () => {
     this.hoveredNodeIndex = null;
+    this.lastHoverSoundIdx = null;
+    this.cursorWakeEnergy = 0;
     this.callbacks.onHover(null);
   };
 
@@ -2661,6 +2719,7 @@ export class SplatScene {
       const e = 1 - Math.pow(1 - this.layoutLerpT, 3);
       for (const n of this.nodes) {
         n.pos.lerpVectors(n.startPos, n.targetPos, e);
+        n.vel.set(0, 0, 0);
       }
     } else {
       this.ignitionPass.uniforms.uLensStrength.value = 0;
@@ -2671,6 +2730,29 @@ export class SplatScene {
       (this.ambientPoints.material as THREE.PointsMaterial).opacity = this.reducedParticles ? 0.36 : 0.56;
       this.ambientPoints.geometry.setDrawRange(0, this.reducedParticles ? 380 : 1350);
       this.bloomPass.strength = this.reducedParticles ? 0.17 : 0.27;
+
+      // Section 1: Zero-G bubble-drift soft spring + importance-scaled repulsion + idle float + cursor wake
+      const activeHeroIdx =
+        this.selectedNodeIndex !== null && this.nodes[this.selectedNodeIndex]
+          ? this.selectedNodeIndex
+          : this.focusedNodeIndex;
+      if (this.reducedMotion) {
+        for (const n of this.nodes) {
+          n.pos.copy(n.targetPos);
+          n.vel.set(0, 0, 0);
+        }
+      } else {
+        this.cursorWakeEnergy *= Math.exp(-dt * 4.2);
+        stepBubblePhysics(
+          this.nodes,
+          dt,
+          this.elapsed,
+          activeHeroIdx,
+          this.hoveredNodeIndex,
+          this.pointerDragging ? null : this.cursorWorldPoint,
+          this.cursorWakeEnergy
+        );
+      }
     }
 
     // Gentle idle orbital drift when unfocused or during brain intro
@@ -2849,14 +2931,31 @@ export class SplatScene {
         const pullForward = heroEase * 6.2 + hoverEase * 2.0;
         node.coverGroup.position.addScaledVector(this.camForward, -pullForward);
 
-        // Subtle ease-out 3D tilt when coming forward (feels like lifting a real book off a shelf)
-        const swayY = !this.reducedMotion && isHero ? Math.sin(this.elapsed * 0.95) * 0.032 : 0;
-        const rotY = heroEase * (-0.17 + swayY) + (1 - heroEase) * hoverEase * -0.14;
-        const rotX = heroEase * 0.055 + hoverEase * 0.04;
+        // Subtle ease-out 3D tilt + gentle cursor parallax tilt (±3.8°) on focused hero cover
+        if (isHero && !this.reducedMotion && !this.pointerDragging) {
+          const px = Math.max(-1, Math.min(1, this.pointer.x > -2 ? this.pointer.x : 0));
+          const py = Math.max(-1, Math.min(1, this.pointer.y > -2 ? this.pointer.y : 0));
+          const pk = 1 - Math.exp(-dt * 5.5);
+          this.tiltSmoothX += (px * 0.068 - this.tiltSmoothX) * pk;
+          this.tiltSmoothY += (py * 0.058 - this.tiltSmoothY) * pk;
+        }
+        const swayY = !this.reducedMotion && isHero ? Math.sin(this.elapsed * 0.95) * 0.028 : 0;
+        const parallaxY = isHero && !this.reducedMotion ? this.tiltSmoothX : 0;
+        const parallaxX = isHero && !this.reducedMotion ? -this.tiltSmoothY : 0;
+        const rotY = heroEase * (-0.17 + swayY + parallaxY) + (1 - heroEase) * hoverEase * -0.14;
+        const rotX = heroEase * (0.055 + parallaxX) + hoverEase * 0.04;
         const rotZ = heroEase * -0.015;
         this.tiltEuler.set(rotX, rotY, rotZ, 'YXZ');
         this.tiltQuat.setFromEuler(this.tiltEuler);
         node.coverGroup.quaternion.copy(this.camera.quaternion).multiply(this.tiltQuat);
+
+        // Optional warm chime once when focused hero crystallizes from stardust
+        if (isHero && node.morphProgress >= 0.72 && !node.chimePlayed) {
+          node.chimePlayed = true;
+          this.ambientAudio.playCrystallizeChime();
+        } else if (!isHero && node.morphProgress < 0.25) {
+          node.chimePlayed = false;
+        }
 
         const baseScale = 0.48 + 0.52 * node.coverAlpha;
         const scale = baseScale * (0.94 + heroEase * 0.42 + hoverEase * 0.16);
@@ -3069,6 +3168,10 @@ export class SplatScene {
         pArr[vIdx + 5] = nb.pos.z;
 
         const dim = Math.min(na.currentDim, nb.currentDim);
+        // Edge tension brightness: drifting bubbles nudging closer subtly warm their link; stretched links soften
+        const restDist = Math.max(0.5, na.targetPos.distanceTo(nb.targetPos));
+        const liveDist = na.pos.distanceTo(nb.pos);
+        const tension = Math.max(0.68, Math.min(1.42, restDist / Math.max(0.5, liveDist)));
         // Hide wireframe net during intro & explosion; keep subtly dimmed after ignition for readability
         let alpha = 0;
         if (this.introState === 'brain') {
@@ -3077,7 +3180,7 @@ export class SplatScene {
           alpha = (this.reducedMotion && !this.scrubActive ? smoothstep(0.4, 1.0, this.reducedFadeT) : smoothstep(2.08, IGNITION_DURATION, this.explodeTime)) * 0.19 * dim;
           this.tempColor.copy(this.slateEdgeColor);
         } else {
-          alpha = (anchorNode ? 0.085 : 0.19) * dim;
+          alpha = (anchorNode ? 0.085 : 0.19) * dim * tension;
           this.tempColor.copy(this.slateEdgeColor);
         }
 
@@ -3088,7 +3191,7 @@ export class SplatScene {
           const glow = 1 - smoothstep(rInner * 0.4, rOuter * 1.15, near);
           if (glow > 0.01) {
             this.tempColor.lerp(this.brassColor, glow * 0.85);
-            alpha = (0.085 + glow * 0.28) * dim;
+            alpha = (0.085 + glow * 0.28) * dim * (0.85 + 0.15 * tension);
           }
         }
 
@@ -3113,6 +3216,22 @@ export class SplatScene {
       this.ambientPoints.geometry.setDrawRange(0, 1350);
     }
     this.ambientPoints.rotation.y += this.reducedMotion ? 0 : dt * 0.008;
+    // Foreground parallax dust motes gently counter-rotate for rich depth
+    this.foregroundDust.visible = this.introState === 'done' && !this.reducedMotion && !this.reducedParticles;
+    if (this.foregroundDust.visible) {
+      this.foregroundDust.rotation.y -= dt * 0.014;
+      this.foregroundDust.rotation.x = Math.sin(this.elapsed * 0.11) * 0.03;
+    }
+    // Traveling synaptic light packets along proximity & K-nearest edges
+    this.edgePulses.update(
+      dt,
+      this.introState === 'done' && !this.reducedMotion,
+      this.reducedParticles,
+      this.nodes,
+      this.meshEdges,
+      this.focusedNodeIndex,
+      this.kNeighborSet
+    );
     this.nebulaDome.material.uniforms.uTime.value = this.elapsed;
     this.grainPass.uniforms.uTime.value = this.elapsed;
     this.updateBackgroundCosmicEvents(dt);
@@ -3208,6 +3327,10 @@ export class SplatScene {
       p.mesh.geometry.dispose();
       p.mesh.material.dispose();
     }
+    this.foregroundDust.geometry.dispose();
+    this.foregroundDust.material.dispose();
+    this.edgePulses.dispose();
+    this.ambientAudio.dispose();
     this.sharedCoverGeo.dispose();
     this.sharedShadowGeo.dispose();
     this.sharedBorderGeo.dispose();

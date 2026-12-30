@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookPlus, Check, FileJson, ImageDown, Layers, Loader2, Orbit, RotateCcw, Search, X } from 'lucide-react';
+import { BookPlus, Check, FileJson, ImageDown, Layers, Loader2, Orbit, RotateCcw, Search, Volume2, VolumeX, X } from 'lucide-react';
 import type { Book, BulkStack, HoverTarget, LayoutMode, LibraryPayload, SelectedEntity } from './types';
 import { fetchLibrary, streamMissingCovers, updateBook } from './lib/api';
 import { SplatScene } from './scene/SplatScene';
@@ -29,6 +29,7 @@ export default function App() {
   const [instanceModalOpen, setInstanceModalOpen] = useState(false);
   const [introActive, setIntroActive] = useState(() => !new URLSearchParams(window.location.search).has('skipIntro'));
   const [introExploding, setIntroExploding] = useState(false);
+  const [ambientAudio, setAmbientAudio] = useState(false);
   const [reducedParticles, setReducedParticles] = useState(() => {
     try {
       return localStorage.getItem('splatshelf.reducedParticles') === '1';
@@ -119,6 +120,10 @@ export default function App() {
   useEffect(() => {
     sceneRef.current?.setKNeighbors(kNeighbors);
   }, [kNeighbors]);
+
+  useEffect(() => {
+    sceneRef.current?.setAmbientAudioEnabled(ambientAudio);
+  }, [ambientAudio, library !== null]);
 
   useEffect(() => {
     sceneRef.current?.setReducedParticles(reducedParticles);
@@ -600,6 +605,22 @@ export default function App() {
             title="Switch, clone, or create a new shelf instance"
           >
             <Layers size={14} /> Shelf
+          </button>
+          <button
+            type="button"
+            className="action-btn"
+            aria-pressed={ambientAudio}
+            onClick={() => {
+              setAmbientAudio((prev) => {
+                const next = !prev;
+                showToast(next ? 'Ambient audio enabled (subtle chimes & space bed).' : 'Ambient audio muted.');
+                return next;
+              });
+            }}
+            title={ambientAudio ? 'Mute procedural ambient sound' : 'Enable subtle procedural ambient sound'}
+            aria-label={ambientAudio ? 'Mute ambient sound' : 'Enable ambient sound'}
+          >
+            {ambientAudio ? <Volume2 size={14} /> : <VolumeX size={14} />}
           </button>
           <button
             type="button"
